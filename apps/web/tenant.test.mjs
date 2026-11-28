@@ -23,7 +23,7 @@ import {
 	invitationLifetimeMs,
 	openTenantStore,
 } from './tenant-store.mjs';
-import { resolveTenantScope, tenantCapabilities, tenantPermissionMatrix } from './tenant-service.mjs';
+import { requireWorkspaceTenant, resolveTenantScope, tenantCapabilities, tenantPermissionMatrix } from './tenant-service.mjs';
 import { capabilityForTenantRequest, tenantSurfaceManifest } from './tenant-contract.mjs';
 import { serveTenantRequest } from './tenant-files.mjs';
 import { WorkspaceError } from './workspace-contract.mjs';
@@ -965,4 +965,17 @@ test('the surface manifest covers every entry point the task book requires', () 
 		// manifest exists to prevent.
 		assert.equal(typeof entry.tenantGate, 'boolean', entry.surface + ' must declare whether the tenant gate applies');
 	}
+});
+
+test('the workspace-tenant comparison refuses both an absent and a different workspace', () => {
+	// The helper is the named form of step (2) of `resolveTenantScope`. It has no call site
+	// today, so the only thing keeping it correct is this test: a workspace id that is not
+	// the one the scope was resolved for must be concealed, never reported as a permission
+	// error, and a scope without a workspace must be a 400 rather than a silent mismatch.
+	const scope = Object.freeze({ tenantId: 't-alpha', workspaceId: 'ws-one', tenantRole: 2, workspaceRole: 2 });
+	assert.equal(requireWorkspaceTenant(scope, 'ws-one'), scope);
+	for (const absent of [undefined, null, { tenantId: 't-alpha', workspaceId: null }]) {
+		assert.throws(() => requireWorkspaceTenant(absent, 'ws-one'), (error) => error.status === 400 && error.code === 'WorkspaceRequired');
+	}
+	assert.throws(() => requireWorkspaceTenant(scope, 'ws-two'), (error) => error.status === 404 && error.code === 'NotFound');
 });

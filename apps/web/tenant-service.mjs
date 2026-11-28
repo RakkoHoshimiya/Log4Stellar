@@ -95,7 +95,7 @@ export async function resolveTenantScope({ store, readWorkspaceMapping, principa
 
 	// (1) Active tenant membership. `describeMembership` already conceals a missing tenant,
 	// a missing membership and a suspended tenant behind the same 404.
-	const membership = store.describeMembership(principalId, tenantId);
+	const membership = await store.describeMembership(principalId, tenantId);
 	// A tenant-scoped call also has to satisfy the tenant-level right it names; a
 	// workspace-scoped call stops at membership here and is gated by the workspace role in
 	// step (4), because a workspace role is not a tenant capability.
@@ -166,6 +166,12 @@ export async function resolveTenantScope({ store, readWorkspaceMapping, principa
  * from a header, a query parameter or a path segment, and the tenant id from the path.
  * Keeping the comparison here means a route cannot compare the two in the wrong order or
  * compare one of them to itself.
+ *
+ * Every route reaches `resolveTenantScope` directly, which performs the same comparison as
+ * step (2) *before* it looks at a role. This helper stays the single named place for the
+ * rule so a future route that reads a workspace id out of a header compares it against a
+ * scope it already holds instead of re-deriving the check; `tenant-service.test.mjs` pins
+ * the behaviour so it cannot rot unnoticed.
  */
 export function requireWorkspaceTenant(scope, expectedWorkspaceId) {
 	if (scope === undefined || scope === null || scope.workspaceId === null) {

@@ -484,6 +484,12 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 	}
 	const idle = clampIdleSeconds(idleSeconds ?? Number(process.env.LOG4STELLAR_IDLE_SECONDS ?? 86_400));
 	const limit = createRateLimiter();
+	// A reauthentication attempt costs an argon2id verification (~19 MiB, two passes),
+	// so the loop that must not be free is the one that keeps guessing a password
+	// from an already-stolen session. The verify routes keep their tighter window
+	// (3 per 10 s, matching the library); this one is deliberately looser than a
+	// human needs but far below what a brute-force loop wants.
+	const reauthLimit = createRateLimiter({ windowSeconds: 60, max: 10 });
 	let secretPromise;
 
 	function secretOf() {
@@ -513,7 +519,13 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 			throw new WorkspaceError(401, accountSecurityErrorCodes.twoFactorChallengeRequired);
 		}
 		const row = yield* currentSessionRow(token);
-		if (!row) {
+		// The row existing is not the same as the row being valid. better-auth deletes an
+		// expired session lazily, so a management route reached with a token whose
+		// `expiresAt` has already passed must be refused here rather than trusted because
+		// the row is still on disk — the same read-modify-write window an idle session
+		// leaves open on every other surface.
+		const expiresAtMs = Date.parse(row.expiresAt);
+		if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
 			throw new WorkspaceError(401, accountSecurityErrorCodes.sessionExpired);
 		}
 		return row;
@@ -521,9 +533,21 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 
 	// Verifies `password` against the credential account of `userId` without ever
 	// copying the supplied value anywhere it could be logged.
+	//
+	// Reauthentication is a password check performed *inside* an authenticated
+	// session, which is exactly the shape an attacker who stole a cookie wants: it
+	// turns a bearer token into an offline-verifiable secret. better-auth's
+	// sign-in throttle does not cover these routes, so the attempt accounting has
+	// to happen here. A wrong password is counted like a wrong second factor: the
+	// per-account lockout (10 failures / 15 minutes) then applies to reauth too,
+	// and the limiter keeps a guessing loop from saturating a core with argon2
+	// work in the meantime.
 	async function assertPassword(userId, password) {
 		if (typeof password !== 'string' || password.length === 0) {
 			throw new WorkspaceError(401, accountSecurityErrorCodes.reauthenticationRequired);
+		}
+		if (!reauthLimit('reauth:' + userId)) {
+			throw new WorkspaceError(429, 'TooManyRequests');
 		}
 		const context = await auth.$context;
 		const account = await database.prepare("SELECT id, password FROM account WHERE userId = ? AND providerId = 'credential'").get(userId);
@@ -532,14 +556,23 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 		}
 		const valid = await context.password.verify({ hash: String(account.password), password });
 		if (!valid) {
+			await recordFailure(userId, Date.now());
 			throw new WorkspaceError(401, accountSecurityErrorCodes.reauthenticationRequired);
 		}
 		return String(account.id);
 	}
 
 	function metadataOf(ctx) {
-		const forwarded = ctx.get('x-log4stellar-peer');
-		const remote = typeof forwarded === 'string' && forwarded.length > 0 ? forwarded : (ctx.req?.socket?.remoteAddress ?? '');
+		// `x-log4stellar-peer` exists for one reason: the gateway re-issues the browser's
+		// request to the better-auth handler and must carry the socket address along, which
+		// is why auth.mjs:199 lists it as the library's ipAddress header. That makes it an
+		// internal header. Reading it here would let the browser pick the address recorded
+		// in `session.ipAddress`, which is exactly what the account-security page shows the
+		// user as "the network this session came from" — a stolen cookie could then be made
+		// to look like the user's own laptop. The socket address is authoritative; a
+		// reverse proxy that terminates TLS must be configured to overwrite it (see
+		// deploy/nginx/lan-http.conf.example), never to pass a browser-supplied value.
+		const remote = ctx.req?.socket?.remoteAddress ?? '';
 		return { ipAddress: String(remote).slice(0, 128), userAgent: String(ctx.get('user-agent') ?? '').slice(0, 256) };
 	}
 
@@ -766,6 +799,12 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 			yield* claimTotpStep(database, current.userId, result.step, nowMs);
 			yield database.prepare('UPDATE user SET twoFactorEnabled = TRUE WHERE id = ?').run(current.userId);
 			yield* markSessionFactor(database, current.id);
+			// Enrolling the second factor is the response to "I think someone has my
+			// password". Leaving the sessions that password already bought alive would
+			// make the enrol a report rather than a remedy, so every other session is
+			// revoked in the same transaction — the same rule password change and
+			// disable already follow.
+			yield* deleteOtherSessions(database, current.userId, current.token);
 		});
 		return { body: { ok: true, twoFactorEnabled: true } };
 	}
@@ -784,11 +823,27 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 		const secret = await requireSecret();
 		if (isRecoveryCode(code)) {
 			const stored = await decodeEncryptedCodes(secret, row.backupCodes);
-			consumeRecoveryCode(code, stored);
+			try {
+				consumeRecoveryCode(code, stored);
+			} catch (error) {
+				// A wrong recovery code is a second-factor failure like any other and must
+				// feed the same lockout counter; otherwise the management routes would be
+				// the one place where a code can be guessed without limit.
+				if (error instanceof WorkspaceError && error.code === accountSecurityErrorCodes.invalidRecoveryCode) {
+					await recordFailure(current.userId, nowMs);
+				}
+				throw error;
+			}
+			// The presented code is spent by CAS when the caller's transaction commits:
+			// `disable` deletes the whole twoFactor row guarded by the old ciphertext and
+			// `regenerateRecoveryCodes` replaces the set guarded the same way. A code
+			// presented here therefore stops working at the moment the operation that
+			// demanded it succeeds — see the CAS in each handler.
 			return { current, row, secret, step: undefined };
 		}
 		const result = await verifyTotpCode({ userId: current.userId, row, code: normalizeTotpCode(code), nowMs });
 		if (!result.ok) {
+			await recordFailure(current.userId, nowMs);
 			throw new WorkspaceError(401, result.reason === 'replayed' ? accountSecurityErrorCodes.totpCodeReplayed : accountSecurityErrorCodes.invalidTotpCode);
 		}
 		return { current, row, secret, step: result.step };
@@ -916,10 +971,17 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 		if (!match) {
 			throw new WorkspaceError(404, accountSecurityErrorCodes.sessionNotFound);
 		}
-		await database.prepare(
+		// The conflict target is the session id alone, so the update is also constrained to
+		// the row this account owns: a label is this user's private annotation on their own
+		// device, not a field another account may overwrite by naming the same session.
+		const written = await database.prepare(
 			`INSERT INTO account_session_label (session_id, user_id, label, updated_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT (session_id) DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at`,
+			ON CONFLICT (session_id) DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at
+			WHERE account_session_label.user_id = excluded.user_id`,
 		).run(sessionId, current.userId, label, nowMs);
+		if (Number(written?.changes) === 0) {
+			throw new WorkspaceError(404, accountSecurityErrorCodes.sessionNotFound);
+		}
 		return { body: { ok: true, id: sessionId, device: label } };
 	}
 

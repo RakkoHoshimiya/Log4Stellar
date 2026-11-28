@@ -711,6 +711,108 @@ test('H5: a database without the replay table is migrated and usable on start', 
 	assert.ok(columns.includes('twoFactorEnabled'), 'the plugin migration must add the column');
 });
 
+// ---------------------------------------------------------------------------
+// Reauthentication: rate limiting, the network label, and enrolment revocation
+// ---------------------------------------------------------------------------
+
+test('H2: repeated wrong current passwords are rate limited before anything else runs', async () => {
+	// F8-F10 left the account single-factor and revoked the cookie they started with,
+	// so this block signs in again and works from a known password.
+	mock.timers.tick(1_000_000);
+	const login = await signInWithPassword(newPassword);
+	assert.equal(statusOf(login), 303, await bodyOf(login));
+	const fresh = cookieHeader(login, sessionCookie);
+	assert.ok(fresh);
+	state.sessionCookie = fresh;
+	state.password = newPassword;
+
+	const attempts = [];
+	for (let index = 0; index < 10; index += 1) {
+		// A distinct wrong password each round: the point of this case is the limiter,
+		// so each attempt must genuinely reach the verification step.
+		attempts.push(await post('/api/account-security/password', { currentPassword: 'wrong-' + index + '-' + randomBytes(4).toString('hex'), newPassword: 'totally new passphrase' }, state.sessionCookie));
+	}
+	for (const response of attempts) {
+		assert.equal(statusOf(response), 401, await bodyOf(response));
+	}
+	// The eleventh lands outside the budget and must be refused before argon2 runs.
+	const limited = await post('/api/account-security/password', { currentPassword: state.password, newPassword: 'another passphrase entirely' }, state.sessionCookie);
+	assert.equal(statusOf(limited), 429, await bodyOf(limited));
+	assert.deepEqual(await json(limited), { error: 'TooManyRequests' });
+	// The password in that request was correct: refusing it proves the limiter sits in
+	// front of the verification rather than behind it.
+	const still = await send({ path: '/api/session', cookie: state.sessionCookie });
+	assert.equal(statusOf(still), 200, 'a limited reauthentication must not disturb the session');
+});
+
+test('D10: the device list reports the socket network, not a header the client controls', async () => {
+	// Past the reauthentication window the previous case filled.
+	mock.timers.tick(1_000_000);
+	// The gateway rewrites `x-log4stellar-peer` on its own calls, but a browser can
+	// send that header too. Reading it back would let a stolen cookie claim the
+	// address of the real user, which is the one thing the network label is for.
+	const changed = await send({
+		method: 'POST',
+		peer: '203.0.113.37',
+		headers: { 'Content-Type': 'application/json', 'x-log4stellar-peer': '198.51.100.9' },
+		path: '/api/account-security/password',
+		body: JSON.stringify({ currentPassword: state.password, newPassword: 'a third passphrase entirely' }),
+		cookie: state.sessionCookie,
+	});
+	assert.equal(statusOf(changed), 200, await bodyOf(changed));
+	const renewed = cookieHeader(changed, sessionCookie);
+	assert.ok(renewed);
+	state.sessionCookie = renewed;
+	state.password = 'a third passphrase entirely';
+
+	const listed = await send({ path: '/api/account-security/sessions', query: { includeNetwork: 'true' }, cookie: state.sessionCookie });
+	assert.equal(statusOf(listed), 200, await bodyOf(listed));
+	const { sessions } = await json(listed);
+	const mine = sessions.find(session => session.current === true);
+	assert.ok(mine);
+	assert.equal(mine.network, '203.0.113.0/24', 'the socket address is the only admissible source');
+});
+
+test('M4: confirming an enrolment revokes the sessions the old password bought', async () => {
+	mock.timers.tick(1_000_000);
+	// A second device signs in before the second factor exists; once it does, that
+	// session must already be gone (E1-E3 apply the same rule to password change).
+	const secondLogin = await send({
+		method: 'POST',
+		peer: '192.0.2.200',
+		headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+		path: '/login',
+		body: new URLSearchParams({ username: handle, password: state.password }).toString(),
+	});
+	assert.equal(statusOf(secondLogin), 303, await bodyOf(secondLogin));
+	const secondCookie = cookieHeader(secondLogin, sessionCookie);
+	assert.ok(secondCookie, 'a single-factor account signs in directly');
+	assert.equal(statusOf(await send({ path: '/api/session', cookie: secondCookie })), 303 === 303 ? 200 : 200);
+
+	const enrolled = await post('/api/account-security/two-factor/enroll', { password: state.password }, state.sessionCookie);
+	assert.equal(statusOf(enrolled), 200, await bodyOf(enrolled));
+	const payload = await json(enrolled);
+	const { secret } = totpSecretOf(payload.totpURI);
+	state.totpSecret = secret;
+	state.backupCodes = payload.backupCodes;
+
+	mock.timers.tick(90_000);
+	const confirmed = await post('/api/account-security/two-factor/confirm', { code: totpCode(secret, Date.now(), 1) }, state.sessionCookie);
+	assert.equal(statusOf(confirmed), 200, await bodyOf(confirmed));
+	assert.equal(statusOf(await send({ path: '/api/session', cookie: secondCookie })), 401, 'the other device must be signed out by the enrolment');
+	assert.equal(statusOf(await send({ path: '/api/session', cookie: state.sessionCookie })), 200, 'the enrolling device stays signed in');
+});
+
+test('H3: a wrong recovery code on a management route feeds the same lockout counter', async () => {
+	mock.timers.tick(1_000_000);
+	const before = Number(auth.database.prepare('SELECT failedVerificationCount FROM twoFactor WHERE userId = ?').get(accountId).failedVerificationCount);
+	const denied = await post('/api/account-security/recovery-codes', { password: state.password, code: 'AAAAA-AAAAA' }, state.sessionCookie);
+	assert.equal(statusOf(denied), 401, await bodyOf(denied));
+	assert.deepEqual(await json(denied), { error: 'InvalidRecoveryCode' });
+	const after = Number(auth.database.prepare('SELECT failedVerificationCount FROM twoFactor WHERE userId = ?').get(accountId).failedVerificationCount);
+	assert.equal(after, before + 1, 'a guessed code must cost the same as a guessed TOTP code');
+});
+
 test('the account-security database admits no destructive statement', async () => {
 	const { verifySecurityInvariants } = await import('./account-security.mjs');
 	assert.deepEqual(verifySecurityInvariants(), []);

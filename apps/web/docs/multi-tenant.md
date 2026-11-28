@@ -32,6 +32,8 @@
 
 **关键约束二：工作区 owner 不等于租户管理员。** 一个 owner 可以读写自己工作区里的一切，但调 `/api/v1/tenants/:id/members` 会拿到 403。两层各自有各自的判据，任何一层都不因为另一层的高权限而放行。
 
+**关键约束三：工作区的成员关系由该工作区的 owner 管，不由租户管理层代管。** 托管面的 `PUT /api/v2/management/tenants/:id/workspaces/:wid/members/:uid` 与同路径的成员列表，在通过租户管理员校验之后还要走一次 `requireWorkspaceOwner`：调用者必须已经是 `:wid` 的 owner。没有这一步，租户管理员可以把**自己**提升到租户内任意工作区的 owner——那正是约束一想要禁止的「管人的人顺手看别人的笔记」，而且是一条自我提权的捷径。系统因此没有超级管理员：创建工作区的人就是该工作区的最高权限，其余 owner 由现有 owner 授予。
+
 `workspace_member.tenant_id` 从本次发布之前就存在，历史行里全是字面量 `'default'`。`legacyTenantId = 'default'` 就是这个发布继承下来的单工作区部署的租户名。迁移用 `seedLegacyTenant()` 建出对应的一行，而不是另造一个 ID——另造 ID 会让历史成员关系指向一个不存在的租户。
 
 **播种是增量的，不是一次性的。** 全新部署的实际启动顺序是：`create-account.mjs` 先 `openAuth()`，此时 `user` 表是空的，所以播种拿到的管理员列表也是空的，只建出 `tenant` 行。账号随后才被创建。如果播种在「租户已存在」时直接返回，那么这个创建出来的账号会是工作区 owner、但不是租户成员，`GET /api/v1/tenants` 对全系统唯一的运维账号永远返回 `{"tenants":[]}`——部署自己把自己锁在管理面之外。所以第一次 `openAuth()` 建租户行，之后每次 `openAuth()` 以及 `createAccount()` 都会用 `INSERT OR IGNORE` 把「当前工作区的 owner」补进 `tenant_member`：已有行（任何角色）优先，所以这既不会重复插入，也不会把运维手工降级过的管理员重新提权。

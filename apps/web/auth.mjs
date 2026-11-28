@@ -323,6 +323,36 @@ export async function openAuth({ workspaceId = resolveWorkspaceId({ environment:
 	`);
 	const findUserId = database.prepare('SELECT id FROM user WHERE id = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1');
 	const recordAdoption = database.prepare(`INSERT OR IGNORE INTO ${workspaceMetaTable} (key, value) VALUES (?, ?)`);
+	const countOwners = database.prepare('SELECT COUNT(*) AS owners FROM workspace_member WHERE tenant_id = ? AND workspace_id = ? AND role = ?');
+
+	// A workspace without an owner can never be administered again: `workspace.admin` has no
+	// HTTP surface in this release, so the only remaining path is this CLI, and the CLI is
+	// the thing that would have removed the last owner. The tenant store already protects the
+	// last admin inside its own transaction; the CLI had no equivalent, which let an operator
+	// lock a workspace by removing or demoting its only owner. Read and write share one
+	// `BEGIN IMMEDIATE` so two concurrent operators cannot each see the other owner.
+	function inTransaction(run) {
+		database.exec('BEGIN IMMEDIATE');
+		try {
+			const result = run(database);
+			database.exec('COMMIT');
+			return result;
+		} catch (error) {
+			database.exec('ROLLBACK');
+			throw error;
+		}
+	}
+
+	function requireOtherOwner(ignoringUserId, target, action) {
+		const row = findRole.get(tenant, target, ignoringUserId);
+		if (!row || row.role !== workspaceRoles.owner) {
+			return;
+		}
+		const owners = Number(countOwners.get(tenant, target, workspaceRoles.owner).owners);
+		if (owners <= 1) {
+			throw new Error('Refusing to ' + action + ' the last owner of ' + target + '. Add another owner first.');
+		}
+	}
 
 	function roleOf(userId, candidate = workspaceId) {
 		// The placeholder row only exists so an older release package can still sign
@@ -453,7 +483,10 @@ export async function openAuth({ workspaceId = resolveWorkspaceId({ environment:
 			if (target === legacyWorkspace && workspaceId !== legacyWorkspace) {
 				throw new Error('The rollback placeholder row must never be edited as a workspace.');
 			}
-			return removeMember.run(tenant, target, userId).changes;
+			return inTransaction(db => {
+				requireOtherOwner(userId, target, 'remove');
+				return removeMember.run(tenant, target, userId).changes;
+			});
 		},
 		setMemberRole(userId, memberRole, target = workspaceId) {
 			if (!isWorkspaceRole(memberRole)) {
@@ -462,7 +495,12 @@ export async function openAuth({ workspaceId = resolveWorkspaceId({ environment:
 			if (target === legacyWorkspace && workspaceId !== legacyWorkspace) {
 				throw new Error('The rollback placeholder row must never be edited as a workspace.');
 			}
-			return setMemberRole.run(memberRole, tenant, target, userId).changes;
+			return inTransaction(db => {
+				if (memberRole !== workspaceRoles.owner) {
+					requireOtherOwner(userId, target, 'demote');
+				}
+				return setMemberRole.run(memberRole, tenant, target, userId).changes;
+			});
 		},
 	};
 }

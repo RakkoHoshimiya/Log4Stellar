@@ -79,6 +79,24 @@ async function tenantWrite(db, actor, tenantId) {
 	}
 }
 
+// Ownership of a workspace is the highest authority *over that workspace*. This
+// deployment has no system-wide super administrator: a tenant administrator
+// governs people — who belongs to the tenant, what they may become — but not the
+// content or the membership of a workspace they do not own. Without this check a
+// tenant administrator could grant themselves the owner role on any workspace in
+// their tenant and then read it, which is exactly the separation
+// docs/multi-tenant.md §1 states ("tenant administrator is not a workspace
+// member") and which workspace-scoped requests already enforce through
+// resolveTenantScope.
+async function requireWorkspaceOwner(db, actor, workspaceId) {
+	// Keyed by (workspace_id, user_id) alone, so it never reveals whether the
+	// workspace exists: a caller without the owner role gets the same refusal.
+	const row = await one(db, `SELECT role FROM ${grants} WHERE workspace_id=$1 AND user_id=$2`, [workspaceId, actor]);
+	if (row?.role !== 3) {
+		throw denied();
+	}
+}
+
 async function audit(db, tenantId, actor, action, target, detail = null) {
 	await db.query(`
 		INSERT INTO ${prefix}audit(tenant_id,actor_id,action,target,detail,at_ms) VALUES ($1,$2,$3,$4,$5,$6)
@@ -165,10 +183,18 @@ export async function openManagedWorkspaces(pool, { profiles = {} } = {}) {
 				throw new WorkspaceError(400, 'InvalidWorkspaceRole');
 			}
 			return transaction(pool, async db => {
+				// The tenant row is still taken first so that a concurrent tenant-membership
+				// change serialises with this one, and so a caller who is not even a tenant
+				// administrator is refused before anything about the workspace is examined.
 				await tenantWrite(db, actor, tenantId);
 				if (!await one(db, `SELECT id FROM ${workspaces} WHERE tenant_id=$1 AND id=$2`, [tenantId, workspaceId])) {
 					throw missing();
 				}
+				// Membership of a workspace belongs to the workspace's owners, not to the
+				// tenant administration. A tenant administrator who does not own this
+				// workspace cannot add, promote, demote or remove anyone here — including
+				// themselves, which is the escalation this check exists to stop.
+				await requireWorkspaceOwner(db, actor, workspaceId);
 				await membership(db, userId, tenantId);
 				const row = await one(db, `SELECT role,version FROM ${grants} WHERE workspace_id=$1 AND user_id=$2`, [workspaceId, userId]);
 				expectVersion(row, expectedVersion);
@@ -279,6 +305,10 @@ export async function openManagedWorkspaces(pool, { profiles = {} } = {}) {
 			if (!await one(pool, `SELECT 1 FROM ${workspaces} WHERE tenant_id=$1 AND id=$2`, [tenantId, workspaceId])) {
 				throw missing();
 			}
+			// Who may read the notes of a workspace is the workspace's own business. The
+			// tenant administrator role grants no view into another owner's workspace, so
+			// the roster is owner-only for the same reason the write path is.
+			await requireWorkspaceOwner(pool, actor, workspaceId);
 			const { rows } = await pool.query(`SELECT u.username,m.user_id AS "userId",g.role,g.version
 				FROM ${members} m JOIN public."user" u ON u.id=m.user_id
 				LEFT JOIN ${grants} g ON g.workspace_id=$2 AND g.tenant_id=m.tenant_id AND g.user_id=m.user_id

@@ -166,7 +166,10 @@ test('the member command refuses to treat the rollback placeholder as a workspac
 });
 
 test('member management never edits the rollback placeholder row', async t => {
-	const directory = await openLegacyFixture(t, ['alice']);
+	// Two owners, because the CLI now refuses to strip the last one: without a second
+	// owner the revocation below would be rejected for that reason and never reach the
+	// placeholder-row behaviour this test is about.
+	const directory = await openLegacyFixture(t, ['alice', 'carol']);
 
 	// Revoking the member is a write, so it adopts the historical rows first and then
 	// deletes the canonical copy. The placeholder row must survive: it is what keeps
@@ -175,7 +178,12 @@ test('member management never edits the rollback placeholder row', async t => {
 	assert.equal(removed.code, 0, removed.stderr);
 	assert.match(removed.stdout, /Removed alice from log4stellar-main\./);
 	assert.equal(rollbackGate(directory, 'alice'), true, 'the rollback row must survive a revocation');
-	assert.deepEqual(rows(directory), [{ tenant_id: 'default', workspace_id: 'default', user_id: 'alice', role: 3 }]);
+	// Only `alice` was revoked. Her historical row is the whole point; `carol` keeps both
+	// her placeholder row and the canonical row adoption created for her, which is why the
+	// assertion is scoped to the account under test instead of the entire table.
+	assert.deepEqual(rows(directory).filter(row => row.user_id === 'alice'), [
+		{ tenant_id: 'default', workspace_id: 'default', user_id: 'alice', role: 3 },
+	]);
 
 	const account = await openAuth({ workspaceId: storageWorkspace, adopt: false });
 	try {
@@ -194,7 +202,38 @@ test('member management never edits the rollback placeholder row', async t => {
 	} finally {
 		account.database.close();
 	}
-	assert.deepEqual(rows(directory), [{ tenant_id: 'default', workspace_id: 'default', user_id: 'alice', role: 3 }]);
+	assert.deepEqual(rows(directory).filter(row => row.user_id === 'alice'), [
+		{ tenant_id: 'default', workspace_id: 'default', user_id: 'alice', role: 3 },
+	]);
+});
+
+test('the member command refuses to strip the last owner of a workspace', async t => {
+	// `workspace.admin` has no HTTP surface in this release, so this CLI is the only way
+	// to change a role. If it removed or demoted the last owner the workspace would be
+	// permanently unadministrable — nobody left who may add an owner back.
+	const directory = await openLegacyFixture(t, ['alice']);
+
+	const removed = await run(memberCli, ['remove', 'alice'], directory);
+	assert.equal(removed.code, 1, 'removing the only owner must fail');
+	assert.match(removed.stderr, /Refusing to remove the last owner of log4stellar-main/);
+	assert.equal(rollbackGate(directory, 'alice'), true);
+
+	const demoted = await run(memberCli, ['set-role', 'alice', '--role', 'viewer'], directory);
+	assert.equal(demoted.code, 1, 'demoting the only owner must fail');
+	assert.match(demoted.stderr, /Refusing to demote the last owner of log4stellar-main/);
+
+	// Promotion is never blocked by the guard: granting ownership is how a workspace
+	// stops having a single point of failure, so it must work while there is one owner.
+	// `set-role` only rewrites an existing row (it reports "no membership to update"
+	// otherwise), so the second owner arrives through `add --role owner`.
+	await addAccount(directory, 'carol');
+	const promoted = await run(memberCli, ['add', 'carol', '--role', 'owner'], directory);
+	assert.equal(promoted.code, 0, promoted.stderr);
+	assert.equal(rows(directory).find(row => row.workspace_id === storageWorkspace && row.user_id === 'carol')?.role, 3);
+
+	// With a second owner in place the original owner can finally step down.
+	const afterPromotion = await run(memberCli, ['set-role', 'alice', '--role', 'viewer'], directory);
+	assert.equal(afterPromotion.code, 0, afterPromotion.stderr);
 });
 
 test('adding a member never forges the rollback placeholder row', async t => {
