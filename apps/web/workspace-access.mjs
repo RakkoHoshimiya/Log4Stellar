@@ -49,9 +49,9 @@ const granted = new Map([
 const backendMethods = {
 	[workspaceCapabilities.read]: ['stat', 'readDirectory', 'listFiles', 'openRead', 'openRevision', 'searchDocuments', 'searchStatus'],
 	[workspaceCapabilities.history]: ['listVersions', 'listTrash'],
-	[workspaceCapabilities.write]: ['writeFile', 'createDirectory', 'rename'],
-	[workspaceCapabilities.delete]: ['delete'],
-	[workspaceCapabilities.restore]: ['restoreRevision', 'restoreTrash', 'restoreTrashBatch'],
+	[workspaceCapabilities.write]: ['writeFile', 'createDirectory', 'rename', 'syncPutFile', 'syncRename', 'syncMkdir'],
+	[workspaceCapabilities.delete]: ['delete', 'syncDelete'],
+	[workspaceCapabilities.restore]: ['restoreRevision', 'restoreTrash', 'restoreTrashBatch', 'syncRestore', 'syncRollback'],
 	// Rebuilding the search index rewrites derived state for the whole workspace, so it
 	// sits behind the same admin capability the owner already holds; no role gained a
 	// capability here, the method was merely attached to an existing one.

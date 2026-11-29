@@ -393,6 +393,19 @@ test('operator member management lists, adds, re-roles and removes members', asy
 	assert.throws(() => auth.removeMember('user-op', legacyWorkspace), /placeholder/);
 	assert.throws(() => auth.listMembers(legacyWorkspace), /placeholder/);
 
+	// A workspace whose last owner is demoted or removed can never be administered again:
+	// `workspace.admin` has no HTTP surface, so the CLI is the only remaining path and the
+	// CLI is what would have taken the owner away. The guard has to hold for both verbs.
+	assert.throws(() => auth.setMemberRole('user-op', workspaceRoles.viewer, storageWorkspace), /last owner/);
+	assert.throws(() => auth.removeMember('user-op', storageWorkspace), /last owner/);
+	assert.equal(auth.resolveRole('user-op', storageWorkspace), workspaceRoles.owner);
+
+	// With a second owner the same operations are allowed, and the guard follows the rows:
+	// once user-op is demoted the new owner is the last one and cannot be removed any more.
+	insertUser(auth, 'user-backup');
+	auth.addMember('user-backup', workspaceRoles.owner, storageWorkspace);
+	assert.equal(auth.setMemberRole('user-op', workspaceRoles.viewer, storageWorkspace), 1);
+	assert.throws(() => auth.removeMember('user-backup', storageWorkspace), /last owner/);
 	assert.equal(auth.removeMember('user-op', storageWorkspace), 1);
 	assert.equal(auth.resolveRole('user-op', storageWorkspace), undefined);
 	// Losing the last real membership also fails the login gate, so the operator sees a

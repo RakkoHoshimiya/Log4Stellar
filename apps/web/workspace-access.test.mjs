@@ -181,6 +181,44 @@ test('a gated method refuses before delegating and passes through when allowed',
 	assert.deepEqual(backend.calls.at(-1), ['rename', '/a.md', '/b.md']);
 });
 
+test('the incremental sync commits are gated by the same capabilities as the file API', () => {
+	// `syncPutFile` is the method the resumable-upload handler commits through, and
+	// `syncDelete`/`syncRestore`/`syncRollback` are what the sync mount does. Leaving
+	// them out of the map would put them on the facade ungated, so a viewer could
+	// write through the sync API while the mount refused the same content.
+	const sync = {
+		syncPutFile: async () => ({}),
+		syncRename: async () => ({}),
+		syncMkdir: async () => ({}),
+		syncDelete: async () => ({}),
+		syncRestore: async () => ({}),
+		syncRollback: async () => ({}),
+	};
+	const viewer = authorizeWorkspace(sync, { role: 'viewer' });
+	for (const name of Object.keys(sync)) {
+		assert.throws(() => viewer[name](), error => error instanceof WorkspaceError && error.status === 403,
+			'a viewer must be refused ' + name);
+	}
+	const editor = authorizeWorkspace(sync, { role: 'editor' });
+	assert.equal(typeof editor.syncPutFile, 'function');
+	assert.equal(typeof editor.syncMkdir, 'function');
+	assert.equal(typeof editor.syncRename, 'function');
+	assert.equal(typeof editor.syncDelete, 'function');
+	assert.equal(typeof editor.syncRestore, 'function');
+	assert.equal(typeof editor.syncRollback, 'function');
+	// Delete and restore are separate capabilities, so an editor keeps them and the
+	// capability matrix above still decides who may call require() for each.
+	for (const [role, capability, expected] of [
+		[workspaceRoles.viewer, workspaceCapabilities.write, false],
+		[workspaceRoles.editor, workspaceCapabilities.write, true],
+		[workspaceRoles.editor, workspaceCapabilities.delete, true],
+		[workspaceRoles.editor, workspaceCapabilities.restore, true],
+		[workspaceRoles.viewer, workspaceCapabilities.restore, false],
+	]) {
+		assert.equal(allowsWorkspace(role, capability), expected, role + ' / ' + capability);
+	}
+});
+
 test('methods the backend does not implement stay absent on the facade', () => {
 	const facade = authorizeWorkspace({ stat: async () => ({ type: 1 }) }, { role: 'owner' });
 	assert.equal(typeof facade.stat, 'function');

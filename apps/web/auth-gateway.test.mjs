@@ -517,3 +517,175 @@ test('a cross origin preview POST is refused before the opener runs', async () =
 	assert.equal(ctx.status, 403);
 	assert.equal(calls.length, 0);
 });
+
+// ---------------------------------------------------------------------------------------
+// /api/v1/uploads — the commit goes through the capability facade
+// ---------------------------------------------------------------------------------------
+
+test('an upload commit reaches the handler with the facade, not the raw backend', async () => {
+	// The upload handler commits with `syncPutFile`, which is a write like any other.
+	// Handing it `target.backend` would put the only guard in this file's own
+	// `allowsWorkspace` call; handing it the facade keeps the commit behind the same
+	// `require()` path every other write uses.
+	const seen = [];
+	const cache = createWorkspaceBackends({
+		async open(workspaceId) {
+			return {
+				...backend(workspaceId),
+				async syncPutFile(args) {
+					seen.push(['commit', args]);
+					return { status: 201, body: { path: args.path, revisionId: 'r1' } };
+				},
+			};
+		},
+	});
+	const middleware = authGateway({
+		auth: { handler: async () => Response.json(session) },
+		origin,
+		canReadWorkspace: () => true,
+		matchesWorkspaceAccount: () => true,
+		defaultWorkspaceId: () => defaultWorkspace,
+		workspacesOf: () => [{ id: defaultWorkspace, role: 3 }],
+		resolveRole: () => 3,
+		workspaces: cache,
+		resumableUploads: {
+			async handle(ctx, { workspaceId, accountId, backend }) {
+				seen.push(['handle', { workspaceId, accountId, facade: typeof backend.require === 'function', role: backend.role }]);
+				ctx.status = 200;
+				ctx.body = { ok: true };
+			},
+		},
+	}, 1024, () => 'en');
+	const ctx = context('/api/v1/uploads', { [workspaceHeader]: defaultWorkspace, 'Content-Type': 'application/json', Origin: origin.origin }, { method: 'POST', query: {}, body: {} });
+	await middleware(ctx);
+	assert.equal(ctx.status, 200);
+	assert.deepEqual(seen, [[ 'handle', { workspaceId: defaultWorkspace, accountId: user.id, facade: true, role: 3 } ]]);
+	await cache.close();
+});
+
+test('a viewer cannot start an upload and the handler never runs', async () => {
+	let handled = 0;
+	const cache = createWorkspaceBackends({
+		async open(workspaceId) {
+			return {
+				...backend(workspaceId),
+				async syncPutFile() {
+					assert.fail('a viewer must not reach the commit');
+				},
+			};
+		},
+	});
+	const middleware = authGateway({
+		auth: { handler: async () => Response.json(session) },
+		origin,
+		canReadWorkspace: () => true,
+		matchesWorkspaceAccount: () => true,
+		defaultWorkspaceId: () => defaultWorkspace,
+		workspacesOf: () => [{ id: defaultWorkspace, role: 1 }],
+		resolveRole: () => 1,
+		workspaces: cache,
+		resumableUploads: { async handle() { handled += 1; } },
+	}, 1024, () => 'en');
+	const ctx = context('/api/v1/uploads', { [workspaceHeader]: defaultWorkspace, 'Content-Type': 'application/json', Origin: origin.origin }, { method: 'POST', query: {}, body: {} });
+	await middleware(ctx);
+	assert.equal(ctx.status, 403);
+	assert.deepEqual(ctx.body, { error: 'NoPermissions' });
+	assert.equal(handled, 0, 'the upload handler must not see an unauthorized request');
+	await cache.close();
+});
+
+test('a backend without a commit path answers 501 instead of falling through to the mount', async () => {
+	const cache = createWorkspaceBackends({ async open(workspaceId) { return backend(workspaceId); } });
+	const middleware = authGateway({
+		auth: { handler: async () => Response.json(session) },
+		origin,
+		canReadWorkspace: () => true,
+		matchesWorkspaceAccount: () => true,
+		defaultWorkspaceId: () => defaultWorkspace,
+		workspacesOf: () => [{ id: defaultWorkspace, role: 3 }],
+		resolveRole: () => 3,
+		workspaces: cache,
+		resumableUploads: { async handle() { assert.fail('there is no commit path to call'); } },
+	}, 1024, () => 'en');
+	const ctx = context('/api/v1/uploads', { [workspaceHeader]: defaultWorkspace, 'Content-Type': 'application/json', Origin: origin.origin }, { method: 'POST', query: {}, body: {} });
+	await middleware(ctx);
+	assert.equal(ctx.status, 501);
+	assert.deepEqual(ctx.body, { error: 'UploadUnavailable' });
+	await cache.close();
+});
+
+// ---------------------------------------------------------------------------------------
+// The tenant mapping gate fails closed when a mapping table exists
+// ---------------------------------------------------------------------------------------
+
+function mappedGateway({ readWorkspaceMapping, tenants, roles = { [defaultWorkspace]: 3 }, managedWorkspaces }) {
+	const opened = [];
+	const cache = createWorkspaceBackends({
+		async open(workspaceId) {
+			opened.push(workspaceId);
+			return backend(workspaceId);
+		},
+	});
+	const middleware = authGateway({
+		auth: { handler: async () => Response.json(session) },
+		origin,
+		canReadWorkspace: () => true,
+		matchesWorkspaceAccount: () => true,
+		defaultWorkspaceId: () => defaultWorkspace,
+		workspacesOf: () => Object.keys(roles).map(id => ({ id, role: roles[id] })),
+		resolveRole: (_userId, workspaceId) => roles[workspaceId],
+		workspaces: cache,
+		readWorkspaceMapping,
+		tenants,
+		managedWorkspaces,
+	}, 1024, () => 'en');
+	return { middleware, opened };
+}
+
+test('a workspace missing from an existing mapping table is refused, not waved through', async () => {
+	const { middleware, opened } = mappedGateway({
+		readWorkspaceMapping: async workspaceId => workspaceId === defaultWorkspace ? { tenantId: 'tenant-1', status: 'active' } : null,
+		tenants: { async describeMembership() { return { role: 2 }; } },
+		roles: { [defaultWorkspace]: 3, 'unmapped-notes': 3 },
+	});
+	const mapped = context('/static/mount/note.md', { [workspaceHeader]: defaultWorkspace });
+	await middleware(mapped);
+	assert.deepEqual(mapped.body, { type: 1, label: defaultWorkspace });
+
+	// The role row exists, so the old code granted this. A configured reader means
+	// the mapping table is the authority: a row pointing at a workspace nobody bound
+	// (operator CLI, or a half-finished cross-database create) must stay shut.
+	const unmapped = context('/static/mount/note.md', { [workspaceHeader]: 'unmapped-notes' });
+	await middleware(unmapped);
+	assert.equal(unmapped.status, 403);
+	assert.deepEqual(unmapped.body, { error: 'NoPermissions' });
+	assert.deepEqual(opened, [defaultWorkspace], 'an unbound workspace must not be opened');
+});
+
+test('a mapping that is not active, or whose tenant no longer has the caller, is refused', async () => {
+	const pending = mappedGateway({
+		readWorkspaceMapping: async () => ({ tenantId: 'tenant-1', status: 'pending' }),
+		tenants: { async describeMembership() { return { role: 2 }; } },
+	});
+	const suspended = context('/static/mount/note.md', { [workspaceHeader]: defaultWorkspace });
+	await pending.middleware(suspended);
+	assert.equal(suspended.status, 403);
+
+	const former = mappedGateway({
+		readWorkspaceMapping: async () => ({ tenantId: 'tenant-1', status: 'active' }),
+		tenants: { async describeMembership() { const error = new Error('not found'); error.status = 404; throw error; } },
+	});
+	const removed = context('/static/mount/note.md', { [workspaceHeader]: defaultWorkspace });
+	await former.middleware(removed);
+	assert.equal(removed.status, 403);
+	assert.deepEqual(removed.body, { error: 'NoPermissions' });
+});
+
+test('a deployment without a mapping reader keeps the single-tenant behaviour', async () => {
+	// The local-directory backend has no tenant tables at all. Its role row is the
+	// whole answer, which is what the documented single-tenant deployment expects.
+	const { middleware } = mappedGateway({ readWorkspaceMapping: undefined, roles: { [defaultWorkspace]: 3 } });
+	const ctx = context('/static/mount/note.md', { [workspaceHeader]: defaultWorkspace });
+	await middleware(ctx);
+	assert.deepEqual(ctx.body, { type: 1, label: defaultWorkspace });
+});

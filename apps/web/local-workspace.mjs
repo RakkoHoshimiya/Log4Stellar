@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-import { WorkspaceError, normalizeWorkspacePath } from './workspace-contract.mjs';
+import { WorkspaceError, ifMatchHolds, normalizeWorkspacePath } from './workspace-contract.mjs';
 
 export function isInside(root, path) {
 	const difference = relative(root, path);
@@ -156,7 +156,10 @@ export async function createLocalWorkspace(root) {
 					if (info && !options.overwrite) {
 						throw new WorkspaceError(409, 'FileExists');
 					}
-					if (info ? options.etag !== describe(info).etag : Boolean(options.etag)) {
+					// Same precondition semantics as the RustFS backend and the download path: an
+					// absent tag never holds, `*` and a comma-separated list are honoured. Comparing
+					// the raw string would reject a browser resending a stale list (RFC 9110 13.1.1).
+					if (info ? !ifMatchHolds(options.etag, describe(info).etag) : Boolean(options.etag)) {
 						throw new WorkspaceError(412, 'FileChanged');
 					}
 					if (!info && !options.create) {

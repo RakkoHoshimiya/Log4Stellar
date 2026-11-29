@@ -201,6 +201,13 @@ export async function serveTenantRequest(ctx, { principalId, store, readWorkspac
 		}
 
 		if (segments.length === 2 && segments[1] === 'invitations' && ctx.method !== 'POST') {
+			// Listing is a GET/HEAD; anything else on this collection is a method error rather
+			// than a second listing surface. `capabilityForTenantRequest` already refuses the
+			// other verbs, so this only closes the gap for a router that dispatches on shape
+			// before it dispatches on capability.
+			if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
+				throw new WorkspaceError(405, 'MethodNotAllowed');
+			}
 			await resolveTenantScope({ store, principalId, tenantId, capability });
 			const cursor = ctx.query.cursor === undefined ? '' : requireTenantId(ctx.query.cursor, { stored: true });
 			ctx.body = store.listPendingInvitations(principalId, tenantId, {

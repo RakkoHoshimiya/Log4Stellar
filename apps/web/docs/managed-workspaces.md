@@ -11,7 +11,14 @@ node apps/web/create-managed-account.mjs "$PLATFORM_USERNAME" --bootstrap-platfo
 node apps/web/create-managed-account.mjs "$ACCOUNT_USERNAME" < "$ACCOUNT_PASSWORD_FILE"
 ```
 
-用 `LOG4STELLAR_MANAGED_TENANTS=1` 和 `LOG4STELLAR_STORAGE_BACKEND=rustfs` 启动隔离 Web 服务。无工作区的账户登录后进入租户管理页。有工作区的账户可从工作台命令或 `/account/tenants` 进入。平台账户在该页建租户并指定首次管理员。租户管理员创建工作区、发放邀请并配置成员权限。
+用 `LOG4STELLAR_MANAGED_TENANTS=1` 和 `LOG4STELLAR_STORAGE_BACKEND=rustfs` 启动隔离 Web 服务。无工作区的账户登录后进入租户管理页。有工作区的账户可从工作台命令或 `/account/tenants` 进入。平台账户在该页建租户并指定首次管理员。租户管理员创建工作区、发放邀请，并在自己拥有的工作区里配置成员权限。
+
+## 没有系统超级管理员
+
+工作区的最高权限属于该工作区的 owner，不来自任何上层身份：租户管理员、平台管理员都不能凭自己的级别进入或改写一个不属于自己的工作区。具体地，`PUT /api/v2/management/tenants/:id/workspaces/:wid/members/:uid` 和同路径的成员列表都要求调用者**已经是该工作区的 owner**；租户管理员在这条路径上只负责「人在不在这个租户里」，不负责「谁能在工作区里看什么」。
+
+这条边界的代价是有意接受的：创建工作区的人自己就是最高权限，工作区的成员、账密与授权都由这群 owner 自己管；管不好就是自己承担后果，系统不会提供一个能一键接管所有工作区的后门。要增加新 owner，由现有 owner 在同一条路径上授予 role 3——所以任何时刻都至少有一位 owner，最后一位 owner 不能被降级或移出。
+
 
 ## 权限与事务
 

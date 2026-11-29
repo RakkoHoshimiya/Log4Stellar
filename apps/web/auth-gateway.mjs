@@ -113,9 +113,21 @@ function routeParameters(pathname) {
 // unauthenticated route, which is why they default to undefined instead of throwing.
 export function authGateway({ auth, origin, canReadWorkspace, matchesWorkspaceAccount, defaultWorkspaceId, workspacesOf, resolveRole, workspaces, openGitBackend, openKnowledgeStore, openOfficePreview, resolveChallenge, accountSecurity, tenants, readWorkspaceMapping, isPlatformAdmin, createTenantRecord, managedWorkspaces, resumableUploads, extendedSearch, hasSecondFactor }, maxUploadBytes, localeOf, webviewHost) {
 	async function allowsMappedWorkspace(userId, workspaceId) {
-		const mapping = await readWorkspaceMapping?.(workspaceId);
-		if (!mapping) {
+		// Two different "no mapping" situations used to collapse into one answer, and only
+		// one of them is a allow. A deployment that never configured a mapping reader (the
+		// local-directory backend) has no tenant gate at all, so a role row is the whole
+		// answer. A deployment that *did* configure one has a mapping table, and a workspace
+		// missing from it is a workspace nobody bound: an id that exists only in the member
+		// table (created by the operator CLI, or left behind by a failed cross-database
+		// create) must not be reachable just because a role row points at it. Treating the
+		// absent row as "single-tenant, allow" made the gate fail open exactly for those
+		// ids; the tenant API already answers them with the concealed 404.
+		if (typeof readWorkspaceMapping !== 'function') {
 			return !managedWorkspaces;
+		}
+		const mapping = await readWorkspaceMapping(workspaceId);
+		if (!mapping) {
+			return false;
 		}
 		if (mapping.status !== 'active' || !tenants) {
 			return false;
@@ -627,7 +639,13 @@ export function authGateway({ auth, origin, canReadWorkspace, matchesWorkspaceAc
 						if (!allowsWorkspace(target.role, workspaceCapabilities.write)) {
 							throw new WorkspaceError(403, 'NoPermissions');
 						}
-						if (!resumableUploads || typeof target.backend.syncPutFile !== 'function') {
+						// The upload handler commits through `syncPutFile`, which is one of the
+						// methods the `write` capability gates in workspace-access.mjs. It is
+						// handed the facade rather than `target.backend` so that the commit goes
+						// through the same `require()` path as every other write: a future edit
+						// that reorders this check cannot leave an unguarded raw backend in the
+						// handler's hands.
+						if (!resumableUploads || typeof workspace.syncPutFile !== 'function') {
 							throw new WorkspaceError(501, 'UploadUnavailable');
 						}
 						if (uploadingPage) {
@@ -638,7 +656,7 @@ export function authGateway({ auth, origin, canReadWorkspace, matchesWorkspaceAc
 								account: session.user.id, workspaceId: target.id, directory, maxBytes: maxUploadBytes });
 							ctx.status = 200;
 						} else {
-							await resumableUploads.handle(ctx, { workspaceId: target.id, accountId: session.user.id, backend: target.backend });
+							await resumableUploads.handle(ctx, { workspaceId: target.id, accountId: session.user.id, backend: workspace });
 						}
 					} catch (error) {
 						if (!(error instanceof WorkspaceError)) throw error;
