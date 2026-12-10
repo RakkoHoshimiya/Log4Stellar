@@ -136,7 +136,7 @@ function deviceItem(device) {
 	field.setAttribute('aria-label', copy.deviceLabel);
 	edit.append(field, button(copy.rename, 'submit'));
 	edit.addEventListener('submit', run(async () => {
-		await request('/sessions/' + device.id + '/label', { label: field.value });
+		await request('/sessions/' + encodeURIComponent(device.id) + '/label', { label: field.value });
 		await refreshDevices();
 		notify(copy.saved);
 	}));
@@ -144,7 +144,7 @@ function deviceItem(device) {
 	if (!device.current) {
 		const revoke = button(copy.revoke);
 		revoke.addEventListener('click', run(async () => {
-			await request('/sessions/' + device.id + '/revoke', {});
+			await request('/sessions/' + encodeURIComponent(device.id) + '/revoke', {});
 			await refreshDevices();
 			notify(copy.revoked);
 		}));

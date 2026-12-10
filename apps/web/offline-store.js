@@ -211,6 +211,10 @@ export async function openOfflineStore({ scope, indexedDB = globalThis.indexedDB
 			// The idempotency key is generated once and stored; a retry re-sends it byte for
 			// byte. A fresh key per attempt would turn one user edit into several versions.
 			idempotencyKey,
+			// The body travels with the operation, not only with the draft: the replay path
+			// read `operation.text`, which never existed, so every retry sent an empty body
+			// and the server stored a note with no content.
+			text,
 			baseRevision: baseRevision ?? null,
 			mode,
 			digest: bodyDigest,

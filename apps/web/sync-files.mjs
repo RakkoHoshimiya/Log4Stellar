@@ -12,7 +12,7 @@ import {
 	syncHeaders,
 	syncPageLimits,
 } from './sync-contract.mjs';
-import { WorkspaceError } from './workspace-contract.mjs';
+import { normalizeWorkspacePath, WorkspaceError } from './workspace-contract.mjs';
 
 // The sync API is a sibling of /static/mount, not a child: the two have different conflict
 // semantics (412 vs 409, docs/incremental-sync.md §6.2) and must never be routed together.
@@ -71,8 +71,23 @@ function keyOf(ctx) {
 // `overwrite` and `keepBoth` are not decoration: same key with overwrite flipped from
 // false to true is a different request, and replaying the first answer would tell the
 // client "done" about a replacement that never ran.
-function fingerprintOf(method, path, { targetPath, baseRevision, device, mode, overwrite, keepBoth } = {}) {
-	return idempotencyFingerprint({ method, path, targetPath, baseRevision, device, mode, overwrite, keepBoth });
+function fingerprintOf(method, route, { path, targetPath, baseRevision, device, mode, overwrite, keepBoth } = {}) {
+	return idempotencyFingerprint({
+		method,
+		// The route and the normalised paths, so `/a/b` and `/a//b` are the same request while
+		// `rename` and `mkdir` carrying the same body are not. `syncPutFile` normalised its
+		// path before hashing; these routes did not, so an equivalent retry was answered with
+		// `409 IdempotencyKeyReused` instead of the original result.
+		route,
+		path: typeof path === 'string' ? path : undefined,
+		targetPath: typeof targetPath === 'string' ? targetPath : null,
+		lowerTarget: typeof targetPath === 'string' && /^[0-9a-fA-F-]{36}$/.test(targetPath) ? targetPath.toLowerCase() : undefined,
+		baseRevision: typeof baseRevision === 'string' ? baseRevision.toLowerCase() : baseRevision,
+		device,
+		mode,
+		overwrite,
+		keepBoth,
+	});
 }
 
 function baseRevisionOf(ctx, required) {
@@ -208,7 +223,7 @@ export async function serveSyncRequest(ctx, workspace, backend, workspaceId, max
 				path: target,
 				recursive,
 				idempotencyKey: keyOf(ctx),
-				fingerprint: fingerprintOf('DELETE', target, { targetPath: recursive ? '*' : null, device }),
+				fingerprint: fingerprintOf('DELETE', 'delete', { path: normalizeWorkspacePath(target), targetPath: recursive ? '*' : null, device }),
 				device,
 			});
 			ctx.status = result.status;
@@ -228,7 +243,10 @@ export async function serveSyncRequest(ctx, workspace, backend, workspaceId, max
 				to: body.to,
 				overwrite: body.overwrite === true,
 				idempotencyKey: keyOf(ctx),
-				fingerprint: fingerprintOf('POST', body.from, { targetPath: body.to, device, overwrite: body.overwrite === true }),
+				fingerprint: fingerprintOf('POST', 'rename', {
+					path: normalizeWorkspacePath(body.from), targetPath: normalizeWorkspacePath(body.to),
+					device, overwrite: body.overwrite === true,
+				}),
 				device,
 			});
 			ctx.status = result.status;
@@ -246,7 +264,7 @@ export async function serveSyncRequest(ctx, workspace, backend, workspaceId, max
 			const result = await backend.syncMkdir({
 				path: body.path,
 				idempotencyKey: keyOf(ctx),
-				fingerprint: fingerprintOf('POST', body.path, { device }),
+				fingerprint: fingerprintOf('POST', 'mkdir', { path: normalizeWorkspacePath(body.path), device }),
 				device,
 			});
 			ctx.status = result.status;
@@ -265,7 +283,7 @@ export async function serveSyncRequest(ctx, workspace, backend, workspaceId, max
 				trashId: body.trashId,
 				keepBoth: body.keepBoth === true,
 				idempotencyKey: keyOf(ctx),
-				fingerprint: fingerprintOf('POST', '/sync/v1/restore', { targetPath: body.trashId, device, keepBoth: body.keepBoth === true }),
+				fingerprint: fingerprintOf('POST', 'restore', { targetPath: body.trashId, device, keepBoth: body.keepBoth === true }),
 				device,
 			});
 			ctx.status = result.status;
@@ -291,7 +309,9 @@ export async function serveSyncRequest(ctx, workspace, backend, workspaceId, max
 				revisionId: body.revisionId,
 				baseRevision,
 				idempotencyKey: keyOf(ctx),
-				fingerprint: fingerprintOf('POST', body.path, { targetPath: body.revisionId, baseRevision, device }),
+				fingerprint: fingerprintOf('POST', 'rollback', {
+					path: normalizeWorkspacePath(body.path), targetPath: body.revisionId, baseRevision, device,
+				}),
 				device,
 			});
 			ctx.status = result.status;

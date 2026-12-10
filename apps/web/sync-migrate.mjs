@@ -158,6 +158,24 @@ export const syncSchemaExpectations = {
 			unique: false,
 			columns: ['workspace_id', 'expires_ms'],
 		},
+		{
+			name: 'storage_snapshots_seq_idx',
+			table: 'storage_snapshots',
+			unique: false,
+			columns: ['workspace_id', 'seq', 'created_ms'],
+		},
+		{
+			name: 'storage_changes_sha256_idx',
+			table: 'storage_changes',
+			unique: false,
+			columns: ['workspace_id', 'sha256', 'created_ms'],
+		},
+		{
+			name: 'storage_changes_conflict_idx',
+			table: 'storage_changes',
+			unique: false,
+			columns: ['workspace_id', 'conflict_path', 'seq'],
+		},
 	],
 	// PRIMARY KEY / UNIQUE: matched by definition, not by name, because PostgreSQL picks the
 	// index name and re-creating the constraint under a friendlier name is still correct.

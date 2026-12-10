@@ -197,12 +197,11 @@ export async function openSealer(keyMaterial, options = {}) {
 			const start = headerBytes;
 			const end = size - tagBytes;
 			if (end === start) {
-				// An empty plaintext still has a valid envelope; create the empty file so
-				// the caller's digest comparison sees an empty member, not a missing one.
-				const empty = await this.encryptBytes(Buffer.alloc(0));
-				if (empty.length === 0) {
-					throw new Error('Unreachable: an empty envelope is never empty.');
-				}
+				// An empty plaintext still has an envelope whose tag authenticates the empty
+				// ciphertext. `final()` is what actually verifies it: without this call any
+				// 35-byte file — wrong key, forged tag, arbitrary bytes — "decrypted" cleanly
+				// and produced an empty member that the digest comparison then accepted.
+				decipher.final();
 				await writeFile(destination, Buffer.alloc(0), { flag: 'wx', mode: 0o600 });
 				return { size: 0 };
 			}

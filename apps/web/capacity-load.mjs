@@ -38,8 +38,20 @@ export const loadScenarios = Object.freeze({
 	// `--path /static/mount/<file>` replaces it. Sampling the collection itself returns
 	// 400 FileIsADirectory and would look like a fast, successful measurement.
 	download: { method: 'GET', path: '/static/mount/', anonymous: false, label: '历史附件下载', bytes: true, needsPath: true },
-	search: { method: 'GET', path: '/search/v1?q=plan', anonymous: false, label: '全文搜索' },
-	preview: { method: 'POST', path: '/api/v1/office-previews', anonymous: false, label: '后台预览入队' },
+	// `/search/v1/query` is the route the workbench actually calls; `/search/v1` answered 404,
+	// so the default scenario measured an error path and called it latency.
+	search: { method: 'GET', path: '/search/v1/query?q=plan', anonymous: false, label: '全文搜索' },
+	// The queue endpoint validates a JSON body and a workspace header, so the scenario needs
+	// both; without them every sample was a 400.
+	preview: {
+		method: 'POST',
+		path: '/api/v1/office-previews',
+		anonymous: false,
+		label: '后台预览入队',
+		contentType: 'application/json',
+		body: () => JSON.stringify({ path: '/bench/preview.docx' }),
+		headers: { 'X-Log4Stellar-Workspace': 'bench' },
+	},
 });
 
 /** Turns a sample list into the statistics the acceptance criteria ask for. */
@@ -69,7 +81,7 @@ export function summarizeSamples(samples) {
  * Uses `node:https` rather than fetch so that `timeToFirstByte` is real and the body can be
  * counted without buffering it.
  */
-export function measureRequest({ base, method = 'GET', path = '/', cookie, headers = {}, maxBytes = 64 * 1024 * 1024, timeoutMs = 30_000 }) {
+export function measureRequest({ base, method = 'GET', path = '/', cookie, headers = {}, body, rejectUnauthorized = false, maxBytes = 64 * 1024 * 1024, timeoutMs = 30_000 }) {
 	return new Promise(resolve => {
 		const url = new URL(path, base);
 		const started = performance.now();
@@ -86,7 +98,15 @@ export function measureRequest({ base, method = 'GET', path = '/', cookie, heade
 			settled = true;
 			resolve(result);
 		};
-		const request_ = request(url, { method, headers: { ...(cookie ? { cookie } : {}), ...headers }, rejectUnauthorized: false, timeout: timeoutMs }, response => {
+		const payload = typeof body === 'function' ? body() : body;
+		const request_ = request(url, {
+			method,
+			headers: { ...(cookie ? { cookie } : {}), ...headers },
+			// Certificate verification stays on unless the operator explicitly opts out, so a
+			// `--allow-production` run against a real host still checks the chain.
+			rejectUnauthorized,
+			timeout: timeoutMs,
+		}, response => {
 			response.once('data', () => {
 				firstByte = performance.now() - started;
 			});
@@ -121,12 +141,12 @@ export function measureRequest({ base, method = 'GET', path = '/', cookie, heade
 		request_.on('error', error => {
 			settle({ status: 0, ttfbMs: -1, totalMs: Math.round(performance.now() - started), bytes: 0, error: error.code ?? error.message });
 		});
-		request_.end();
+		request_.end(payload === undefined ? undefined : payload);
 	});
 }
 
 /** Samples one scenario `samples` times with the given concurrency. */
-export async function sampleScenario({ base, scenario, cookie, samples = 5, concurrency = 1, timeoutMs = 30_000, path: pathOverride }) {
+export async function sampleScenario({ base, scenario, cookie, samples = 5, concurrency = 1, timeoutMs = 30_000, path: pathOverride, rejectUnauthorized = false }) {
 	const declared = typeof scenario === 'string' ? loadScenarios[scenario] : scenario;
 	if (!declared) {
 		throw new Error(`Unknown scenario: ${String(scenario)}`);
@@ -155,9 +175,17 @@ export async function sampleScenario({ base, scenario, cookie, samples = 5, conc
 				path: spec.path,
 				cookie: spec.anonymous ? undefined : cookie,
 				// Download bodies are counted, never buffered, so a large ceiling costs nothing;
-			// it exists to stop a runaway response, not to keep memory small.
-			maxBytes: spec.bytes ? 512 * 1024 * 1024 : 64 * 1024 * 1024,
+				// it exists to stop a runaway response, not to keep memory small.
+				maxBytes: spec.bytes ? 512 * 1024 * 1024 : 64 * 1024 * 1024,
 				timeoutMs,
+				// A scenario that needs a request body and headers (the preview queue) gets
+				// them here; without this the sample was a 400, not a measurement.
+				...(spec.body ? { body: spec.body } : {}),
+				headers: {
+					...(spec.contentType ? { 'Content-Type': spec.contentType } : {}),
+					...(spec.headers ?? {}),
+				},
+				rejectUnauthorized,
 			}));
 		}
 	}

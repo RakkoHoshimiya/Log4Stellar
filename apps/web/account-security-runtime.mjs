@@ -16,6 +16,7 @@ import {
 	normalizeDeviceLabel,
 	normalizeRecoveryCode,
 	normalizeTotpCode,
+	passwordPolicy,
 	recoveryCodeParameters,
 	requireSessionId,
 	sessionExpiryAfterSecondFactor,
@@ -515,10 +516,19 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 
 	function* requireCurrentSession(state) {
 		const token = state?.session?.session?.token;
+		// `challengeRequired` — the key that exists. `twoFactorChallengeRequired` was never
+		// defined, so this threw a `WorkspaceError` whose `code` was `undefined` and the
+		// gateway serialised `{}` for every management call made without a challenge.
 		if (typeof token !== 'string') {
-			throw new WorkspaceError(401, accountSecurityErrorCodes.twoFactorChallengeRequired);
+			throw new WorkspaceError(401, accountSecurityErrorCodes.challengeRequired);
 		}
 		const row = yield* currentSessionRow(token);
+		// A session revoked by another device between the state read and this call leaves no
+		// row. Reading `row.expiresAt` off `undefined` threw a TypeError, which the gateway
+		// reports as 500 instead of "your session ended".
+		if (!row) {
+			throw new WorkspaceError(401, accountSecurityErrorCodes.sessionExpired);
+		}
 		// The row existing is not the same as the row being valid. better-auth deletes an
 		// expired session lazily, so a management route reached with a token whose
 		// `expiresAt` has already passed must be refused here rather than trusted because
@@ -546,7 +556,15 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 		if (typeof password !== 'string' || password.length === 0) {
 			throw new WorkspaceError(401, accountSecurityErrorCodes.reauthenticationRequired);
 		}
+		const nowMs = Date.now();
+		// The lockout has to be enforced *before* the hash is computed, otherwise a
+		// locked account still answers guesses — and each guess costs an argon2id
+		// verification whether or not the answer is going to be 429.
+		await assertReauthUnlocked(userId, nowMs);
 		if (!reauthLimit('reauth:' + userId)) {
+			// The in-process limiter is a burst guard, not the lockout: a restart or a
+			// second instance would reset it, so the durable counter below is the authority.
+			await recordReauthFailure(userId);
 			throw new WorkspaceError(429, 'TooManyRequests');
 		}
 		const context = await auth.$context;
@@ -556,10 +574,60 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 		}
 		const valid = await context.password.verify({ hash: String(account.password), password });
 		if (!valid) {
-			await recordFailure(userId, Date.now());
+			await recordReauthFailure(userId);
+			// Feeds the same per-account counter the second factor uses, so a wrong password
+			// and a wrong TOTP cannot be brute forced independently.
+			await recordFailure(userId, nowMs);
 			throw new WorkspaceError(401, accountSecurityErrorCodes.reauthenticationRequired);
 		}
+		await clearReauthFailures(userId);
 		return String(account.id);
+	}
+
+	// Reauthentication lockout. It lives in `verification`, the same table better-auth
+	// already uses for its counters, because every account has that table but only
+	// accounts that enrolled TOTP have a `twoFactor` row — which is why an account
+	// without 2FA used to have no durable lockout at all on the reauth routes.
+	const reauthAttemptPrefix = 'reauth-failures-';
+	const reauthWindowMs = challengePolicy.accountLockDurationSeconds * 1000;
+
+	function reauthIdentifier(userId) {
+		return reauthAttemptPrefix + userId;
+	}
+
+	async function assertReauthUnlocked(userId, nowMs) {
+		const row = await database.prepare('SELECT value, expiresAt FROM verification WHERE identifier = ?').get(reauthIdentifier(userId));
+		if (!row) return;
+		const expiresAtMs = Date.parse(String(row.expiresAt));
+		if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return;
+		const failures = Number(row.value);
+		if (Number.isSafeInteger(failures) && failures >= challengePolicy.accountLockMaxFailedAttempts) {
+			throw new WorkspaceError(429, 'AccountTemporarilyLocked');
+		}
+	}
+
+	async function recordReauthFailure(userId) {
+		await writeTransaction(database, userId, function* () {
+			const identifier = reauthIdentifier(userId);
+			const nowMs = Date.now();
+			const row = yield database.prepare('SELECT value, expiresAt FROM verification WHERE identifier = ?').get(identifier);
+			const live = row && Date.parse(String(row.expiresAt)) > nowMs;
+			const failures = live ? Number(row.value) + 1 : 1;
+			if (!Number.isSafeInteger(failures)) return;
+			if (row) {
+				yield database.prepare('UPDATE verification SET value = ?, expiresAt = ? WHERE identifier = ?')
+					.run(String(failures), new Date(nowMs + reauthWindowMs).toISOString(), identifier);
+				return;
+			}
+			yield database.prepare('INSERT INTO verification (id, identifier, value, expiresAt, createdAt, updatedAt) VALUES (?,?,?,?,?,?)')
+				.run(generateRandomString(32), identifier, String(failures),
+					new Date(nowMs + reauthWindowMs).toISOString(),
+					new Date(nowMs).toISOString(), new Date(nowMs).toISOString());
+		});
+	}
+
+	async function clearReauthFailures(userId) {
+		await database.prepare('DELETE FROM verification WHERE identifier = ?').run(reauthIdentifier(userId));
 	}
 
 	function metadataOf(ctx) {
@@ -627,7 +695,7 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 			assertUnlocked(current, nowMs);
 			const consumed = yield database.prepare('DELETE FROM verification WHERE identifier = ? AND value = ?').run(identifier, userId);
 			if (Number(consumed.changes) !== 1) {
-				throw new WorkspaceError(401, accountSecurityErrorCodes.twoFactorChallengeRequired);
+				throw new WorkspaceError(401, accountSecurityErrorCodes.challengeRequired);
 			}
 			yield* consumeFactor();
 			yield database.prepare('DELETE FROM verification WHERE identifier = ?').run('2fa-attempts-' + identifier);
@@ -658,7 +726,7 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 
 	async function verifyTotp({ ctx, state, nowMs }) {
 		if (!state.challengeLive) {
-			throw new WorkspaceError(401, accountSecurityErrorCodes.twoFactorChallengeRequired);
+			throw new WorkspaceError(401, accountSecurityErrorCodes.challengeRequired);
 		}
 		if (!limit('verify:' + state.challenge.identifier)) {
 			throw new WorkspaceError(429, 'TooManyRequests');
@@ -686,7 +754,7 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 
 	async function verifyRecoveryCode({ ctx, state, nowMs }) {
 		if (!state.challengeLive) {
-			throw new WorkspaceError(401, accountSecurityErrorCodes.twoFactorChallengeRequired);
+			throw new WorkspaceError(401, accountSecurityErrorCodes.challengeRequired);
 		}
 		if (!limit('verify:' + state.challenge.identifier)) {
 			throw new WorkspaceError(429, 'TooManyRequests');
@@ -907,6 +975,11 @@ export function createAccountSecurityRuntime({ auth, database, secret: providedS
 		// password must not reveal whether the new one would have been acceptable.
 		const accountId = await assertPassword(current.userId, currentPassword);
 		validateNewPassword(newPassword, { username: user?.username ?? '' });
+		// The contract says `allowSameAsCurrent: false`; the policy validator only looks at
+		// length, character classes and the username, so this is enforced here.
+		if (!passwordPolicy.allowSameAsCurrent && newPassword === currentPassword) {
+			throw new WorkspaceError(400, accountSecurityErrorCodes.passwordUnchanged);
+		}
 		const context = await auth.$context;
 		const hashed = await context.password.hash(newPassword);
 		const { ipAddress, userAgent } = metadataOf(ctx);

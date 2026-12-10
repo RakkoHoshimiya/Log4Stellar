@@ -608,7 +608,28 @@ export async function serviceStatus(config) {
 /// cannot silently depend on whatever the operator's shell happened to export. Any
 /// extra variable the deployment needs is passed through `LOG4STELLAR_SERVICE_*`.
 function serviceEnvironment(config, release) {
-	const environment = { ...process.env };
+	// An explicit allow-list, which is what the comment above always claimed. Spreading
+	// `process.env` injected whatever the operator's shell exported — NODE_OPTIONS, proxy
+	// variables, a stray token — into the long-lived service process.
+	const passthrough = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR'];
+	const environment = {};
+	for (const name of passthrough) {
+		if (process.env[name] !== undefined) {
+			environment[name] = process.env[name];
+		}
+	}
+	for (const [name, value] of Object.entries(process.env)) {
+		// `LOG4STELLAR_SERVICE_*` is the documented channel for a deployment-specific
+		// variable; `LOG4STELLAR_OFFICE_SOFFICE_VERSION` and the font declaration are read
+		// by the render fingerprint, so they have to survive a switch.
+		if (value === undefined) continue;
+		if (name.startsWith('LOG4STELLAR_SERVICE_')) {
+			environment[name.slice('LOG4STELLAR_SERVICE_'.length)] = value;
+		} else if (name === 'LOG4STELLAR_OFFICE_SOFFICE_VERSION' || name === 'LOG4STELLAR_OFFICE_FONTS'
+			|| name === 'LOG4STELLAR_OFFICE_CACHE_DIR' || name === 'LOG4STELLAR_BACKUP_KEY_FILE') {
+			environment[name] = value;
+		}
+	}
 	environment.LOG4STELLAR_AUTH_DIR = config.authDir;
 	environment.LOG4STELLAR_MANAGED_TENANTS = config.managed ? '1' : '0';
 	environment.LOG4STELLAR_TLS_CERT = config.tlsCert;

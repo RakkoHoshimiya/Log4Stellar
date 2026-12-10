@@ -185,6 +185,9 @@ async function runDump(args, destination, env) {
 	const dump = spawn('docker', [
 		'run', '--rm', '--network', 'host',
 		'-e', 'PGPASSWORD',
+		// Without this the container's pg_dump falls back to `PGSSLMODE=prefer` and silently
+		// drops the certificate verification the host process would have used.
+		...(env.PGSSLMODE ? ['-e', 'PGSSLMODE'] : []),
 		image, 'pg_dump', ...withoutFile,
 	], { env, stdio: ['ignore', 'pipe', 'inherit'] });
 	const exited = new Promise((resolve, reject) => {

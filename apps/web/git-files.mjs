@@ -162,14 +162,9 @@ export async function serveGitRequest(ctx, workspace, backend, workspaceId, maxB
 		}
 
 		if ((ctx.method === 'GET' || ctx.method === 'HEAD') && path.startsWith(gitPath + '/checkpoints/')) {
-			requireGitBackend(backend, 'gitCheckpoints');
+			requireGitBackend(backend, 'gitCheckpoint');
 			const checkpointId = checkpointIdOf(path);
-			const listed = await backend.gitCheckpoints();
-			const checkpoint = listed.checkpoints.find(entry => entry.checkpointId === checkpointId);
-			if (!checkpoint) {
-				throw gitError('CheckpointNotFound');
-			}
-			ctx.body = checkpoint;
+			ctx.body = await backend.gitCheckpoint({ checkpointId });
 			ctx.status = 200;
 			return;
 		}

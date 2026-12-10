@@ -24,6 +24,24 @@ export const convertibleExtensions = new Map([
 	['.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
 ]);
 
+// LibreOffice needs the export filter that matches the *document family*. One
+// `writer_pdf_Export` for all three formats converted `.xlsx` and `.pptx` through the
+// Writer module, which either failed or produced the wrong pagination.
+export const exportFilters = Object.freeze({
+	'.docx': 'pdf:writer_pdf_Export',
+	'.xlsx': 'pdf:calc_pdf_Export',
+	'.pptx': 'pdf:impress_pdf_Export',
+});
+
+/** The `--convert-to` value for one extension; throws for anything not convertible. */
+export function exportFilterFor(extension) {
+	const filter = exportFilters[String(extension).toLowerCase()];
+	if (!filter) {
+		throw new OfficePreviewError(415, 'OfficeUnsupportedFormat');
+	}
+	return filter;
+}
+
 // Explicitly listed so a 415 can say "open the original instead" with certainty
 // instead of guessing from the failure of a conversion attempt.
 export const downloadOnlyExtensions = [
@@ -113,7 +131,9 @@ export function renderProfileFingerprint(environment = process.env) {
 		// CJK fonts decide Office pagination and chart widths, so the declared font
 		// set is part of the fingerprint rather than an undocumented dependency.
 		fonts: environment.LOG4STELLAR_OFFICE_FONTS ?? 'cjk-default',
-		filter: 'pdf:writer_pdf_Export',
+		// The whole filter map is part of the profile: a cached PDF converted with the wrong
+		// family is not reusable after this changes.
+		filter: exportFilters,
 	};
 	const digest = createHash('sha256').update(JSON.stringify(profile)).digest('hex');
 	return digest.slice(0, 32);

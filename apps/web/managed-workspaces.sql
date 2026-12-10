@@ -7,8 +7,13 @@ CREATE TABLE IF NOT EXISTS log4stellar.platform_admins (
 CREATE TABLE IF NOT EXISTS log4stellar.managed_tenants (
     id text PRIMARY KEY,
     name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 128),
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT now(),
+    -- Without a lifecycle column the tenant could not be frozen: `readWorkspaceMapping`
+    -- hard-coded `'active'`, so the gateway's `status !== 'active'` branch was unreachable
+    -- and a compromised tenant had to be handled by deleting its members one by one.
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended'))
 );
+ALTER TABLE log4stellar.managed_tenants ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
 
 CREATE TABLE IF NOT EXISTS log4stellar.managed_tenant_members (
     tenant_id text NOT NULL REFERENCES log4stellar.managed_tenants(id),
@@ -84,5 +89,10 @@ CREATE TABLE IF NOT EXISTS log4stellar.managed_workspace_moves (
     workspace_id text NOT NULL REFERENCES log4stellar.managed_workspaces(id),
     source_tenant_id text NOT NULL REFERENCES log4stellar.managed_tenants(id),
     target_tenant_id text NOT NULL REFERENCES log4stellar.managed_tenants(id),
-    moved_at timestamptz NOT NULL DEFAULT now()
+    moved_at timestamptz NOT NULL DEFAULT now(),
+    -- When the objects left behind in the source tenant were actually removed. NULL means
+    -- they are still there: the move copies, it does not delete, and the source prefix is
+    -- invisible to blob GC (which only reads the workspace's *current* tenant). Recording
+    -- the pending cleanup is what makes it findable and auditable instead of silent leakage.
+    source_cleaned_ms bigint
 );

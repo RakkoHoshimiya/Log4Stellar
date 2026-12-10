@@ -27,8 +27,14 @@ with zipfile.ZipFile(io.BytesIO(source)) as workbook:
         raise ValueError("invalid or oversized Office XML")
     for entry in entries:
         with workbook.open(entry) as item:
-            xml = item.read(entry.file_size + 1).decode("utf-8-sig")
-        if len(xml) > entry.file_size or re.search(r"<!\s*(DOCTYPE|ENTITY)", xml, re.I):
+            raw = item.read(entry.file_size + 1)
+        # The ZIP header's declared size is bytes; `len(xml)` counts *characters*, so a
+        # multi-byte or BOM-prefixed XML body slipped past this check while the entry was
+        # larger than it claimed. Compare lengths in the same unit.
+        if len(raw) > entry.file_size:
+            raise ValueError("unsafe XML")
+        xml = raw.decode("utf-8-sig")
+        if re.search(r"<!\s*(DOCTYPE|ENTITY)", xml, re.I):
             raise ValueError("unsafe XML")
         for element in ET.fromstring(xml).iter():
             field = element.tag.rsplit("}", 1)[-1]

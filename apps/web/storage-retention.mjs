@@ -115,6 +115,40 @@ export function planReclaim({ entries = [], now = Date.now(), diskFreeBytes = In
 
 	for (const category of reclaimCategories) {
 		const group = sortedNewestFirst(byCategory.get(category) ?? []);
+		// Logs are budgeted per directory, not per category. One busy directory used to consume
+		// the whole `keepLogs` allowance, so every quiet directory's logs were reclaimable no
+		// matter how recent — and an over-age log that happened to sit in the top twelve was
+		// kept forever because the count rule was applied before the age rule.
+		if (category === 'log') {
+			const directories = new Map();
+			for (const entry of group) {
+				const directory = entry.path.slice(0, Math.max(0, entry.path.lastIndexOf('/'))) || '.';
+				if (!directories.has(directory)) directories.set(directory, []);
+				directories.get(directory).push(entry);
+			}
+			for (const entries of directories.values()) {
+				let keptInDirectory = 0;
+				for (const entry of entries) {
+					const protectedBy = isProtected(entry);
+					if (protectedBy) {
+						keep(entry, protectedBy);
+						continue;
+					}
+					const age = now - Number(entry.modifiedMs ?? 0);
+					if (age > policy.logMaxAgeMs) {
+						reclaim(entry, reclaimReasons.exceededLogAge);
+						continue;
+					}
+					if (keptInDirectory < policy.keepLogs) {
+						keptInDirectory += 1;
+						keep(entry, reclaimReasons.newest);
+						continue;
+					}
+					reclaim(entry, reclaimReasons.exceededLogCount);
+				}
+			}
+			continue;
+		}
 		// Count budgets only exist for categories where "how many" is the question. Build
 		// output and temporary files are judged by age instead, and `Infinity` here would have
 		// made every entry "kept as newest" and silently disabled the age rules.

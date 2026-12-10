@@ -150,8 +150,9 @@ async function start(options) {
 		child.once('exit', (code, signal) => {
 			record.childPid = undefined;
 			if (stopping) {
+				// `shutdown()` owns the exit path: it removes the pid file and closes the log
+				// before answering, and finishing here raced it.
 				logLine(log, 'release stopped (' + (signal ?? 'exit ' + code) + ')');
-				finish(0);
 				return;
 			}
 			const now = Date.now();
@@ -179,7 +180,11 @@ async function start(options) {
 		record.childPid = child.pid;
 		record.status = 'running';
 		record.updatedAt = new Date().toISOString();
-		void writePidFile(pidFile, record);
+		// A failure to persist the pid file must not take the supervisor down and leave the
+		// child it just spawned unmanaged: log it and keep serving.
+		writePidFile(pidFile, record).catch(error => {
+			logLine(log, 'could not record the child pid (' + (error?.code ?? 'error') + ')');
+		});
 	};
 
 	const shutdown = async signal => {
@@ -237,6 +242,12 @@ async function stop(options) {
 	if (alive(record.supervisorPid)) {
 		terminated.push(record.supervisorPid);
 		process.kill(record.supervisorPid, 'SIGTERM');
+	} else if (alive(record.childPid)) {
+		// The supervisor is gone but its child is not. Signalling only the supervisor used to
+		// wait out the whole timeout and then SIGKILL a service that could have shut down
+		// cleanly in a second.
+		terminated.push(record.childPid);
+		process.kill(record.childPid, 'SIGTERM');
 	}
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {

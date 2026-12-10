@@ -97,7 +97,9 @@ test('a cursor round-trips and keeps its position', () => {
 	);
 	// The token must not be readable as the text it points at, and it must stay short
 	// enough for a query string.
-	assert.match(cursor, /^l4q\.[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
+	// The trailing segment is a keyed HMAC, not a bare digest of the payload: only the
+	// server can produce or verify it.
+	assert.match(cursor, /^l4q\.[A-Za-z0-9_-]+\.[0-9a-f]{32}$/);
 	assert.ok(cursor.length <= searchLimits.cursorMaxLength);
 });
 

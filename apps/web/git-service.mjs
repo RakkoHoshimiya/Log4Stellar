@@ -247,6 +247,17 @@ export function createGitBackend({ workspaceId, actor, storage, environment = pr
 			return { checkpoints };
 		},
 
+		async gitCheckpoint({ checkpointId } = {}) {
+			// A direct primary-key read: listing the newest 200 and filtering in memory made
+			// every older checkpoint a 404 and turned one lookup into 200 `storage.stat` calls.
+			const id = requireCheckpointId(checkpointId);
+			const row = await (await store()).readCheckpoint(workspaceId, id);
+			if (!row) {
+				throw gitError('CheckpointNotFound');
+			}
+			return describeCheckpoint(row);
+		},
+
 		async gitCredentials() {
 			const rows = await (await store()).listCredentials(workspaceId);
 			const bindingRow = await (await store()).readRepository(workspaceId);

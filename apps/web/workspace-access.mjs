@@ -59,7 +59,7 @@ const backendMethods = {
 	// The git gateway wraps a git backend with the same facade, so these names are
 	// gated by exactly the same `require()` path as storage (§2.2) instead of a
 	// second hand written check.
-	[workspaceCapabilities.gitRead]: ['gitRepository', 'gitStatus', 'gitLog', 'gitBranches', 'gitCommit', 'gitCheckpoints', 'gitCredentials', 'gitFetch'],
+	[workspaceCapabilities.gitRead]: ['gitRepository', 'gitStatus', 'gitLog', 'gitBranches', 'gitCommit', 'gitCheckpoints', 'gitCheckpoint', 'gitCredentials', 'gitFetch'],
 	[workspaceCapabilities.gitWrite]: ['gitPush', 'gitSwitchBranch', 'gitCreateCheckpoint', 'gitDeleteCheckpoint'],
 	[workspaceCapabilities.gitAdmin]: ['gitBindRepository', 'gitUnbindRepository', 'gitPutCredential', 'gitDeleteCredential'],
 };

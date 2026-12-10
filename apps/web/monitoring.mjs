@@ -641,9 +641,12 @@ export function isMonitorClient(address, allowlist = []) {
 	if (loopback.includes(normalized)) {
 		return true;
 	}
+	// A dual-stack listener reports every IPv4 peer as `::ffff:a.b.c.d`, and an exact IPv4
+	// allowlist entry could never match that form.
+	const unwrapped = normalized.startsWith('::ffff:') ? normalized.slice('::ffff:'.length) : normalized;
 	const asInt = ipv4ToInt(normalized);
 	for (const entry of allowlist) {
-		if (entry.kind === 'exact' && entry.value === normalized) {
+		if (entry.kind === 'exact' && (entry.value === normalized || entry.value === unwrapped)) {
 			return true;
 		}
 		if (entry.kind === 'cidr' && asInt !== undefined && entry.bits > 0) {
@@ -950,7 +953,9 @@ export function createMonitoring({
 				const up = check.status === 'up' || check.status === 'skipped';
 				metrics.gauge('log4stellar_dependency_up', { dependency: check.name }, up ? 1 : 0);
 				metrics.gauge('log4stellar_dependency_probe_seconds', { dependency: check.name }, Number((check.durationMs / 1000).toFixed(6)));
-				if (!up && check.error) {
+				// Only a real probe failure counts. The cached detail replayed on every scrape
+				// used to add one error per scrape, which inflated the counter with traffic.
+				if (!up && check.error && check.cached !== true) {
 					metrics.increment('log4stellar_dependency_errors_total', { dependency: check.name, code: check.error.code, category: check.error.category });
 				}
 				const detail = check.detail ?? {};
@@ -960,6 +965,9 @@ export function createMonitoring({
 					metrics.gauge('log4stellar_pg_server_waiting', undefined, detail.serverWaiting ?? 0);
 				}
 			}
+			// The status is a label, so a reader that flips between `ready` and `degraded`
+			// would leave the previous label at 1 forever. Reset before writing the new one.
+			metrics.reset('log4stellar_readiness_status');
 			metrics.gauge('log4stellar_readiness_status', { status: answer.status }, 1);
 		}
 

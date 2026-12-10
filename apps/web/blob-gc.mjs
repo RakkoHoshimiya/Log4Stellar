@@ -168,7 +168,10 @@ export function openRustfsInventory(settings, workspaceId, { tenantId } = {}) {
 		async deleteExact(digest, version) {
 			const current = await head(digest);
 			if (!current) return { deleted: false, missing: true };
-			if (version && current.version && version !== current.version) {
+			// Fail closed on an unknown identity: `version` is the ETag this sweep observed,
+			// so a mismatch *or* a missing tag on either side means "not the object I
+			// checked" and the delete must not happen.
+			if (!version || !current.version || version !== current.version) {
 				return { deleted: false, identityChanged: true, current: current.version };
 			}
 			try {
@@ -539,8 +542,35 @@ export function createBlobGc(options) {
 		if (!isValidWorkspaceId(workspaceId) || !digestPattern.test(candidate.digest)) {
 			throw new WorkspaceError(400, 'invalid_candidate');
 		}
-		const sweep = () => sweepUnderFence(scope, candidate, context);
-		return store.withWorkspaceLock ? store.withWorkspaceLock(workspaceId, sweep) : sweep();
+		// The workspace lock is what stops a writer from referencing the object mid-sweep, so
+		// everything inside it runs on the locked connection. The recovery copy is downloaded
+		// *before* the lock is taken: copying up to 512 MiB while holding an exclusive
+		// advisory lock blocked every write to the workspace for the whole download.
+		const download = async () => {
+			if (context.dryRun ?? (settings.apply !== true)) return null;
+			if (candidate.recoveryPath) return candidate.recoveryPath;
+			const current = await store.findCandidate(workspaceId, candidate.digest);
+			if (!current) return null;
+			if (current.recoveryPath) return current.recoveryPath;
+			const source = inventory(workspaceId);
+			const head = await source.head(candidate.digest);
+			if (!head) return null;
+			const target = join(orThrow(settings.recoveryDirectory), workspaceId, candidate.digest);
+			try {
+				await source.copyTo(target, candidate.digest, head.sizeBytes);
+				return target;
+			} catch {
+				// The sweep re-attempts the copy under the lock, which produces the coded
+				// `recovery-copy-failed` outcome the operator report understands.
+				return null;
+			}
+		};
+		const prepared = await download();
+		const sweep = () => sweepUnderFence(scope,
+			prepared ? { ...candidate, recoveryPath: prepared } : candidate, context);
+		return store.withWorkspaceLock
+			? store.withWorkspaceLock(workspaceId, sweep)
+			: sweep();
 	}
 
 	async function sweepUnderFence(scope, candidate, context) {
@@ -554,7 +584,13 @@ export function createBlobGc(options) {
 
 		const current = await store.findCandidate(workspaceId, digest);
 		if (!current) return { action: 'cancelled', reason: 'candidate-not-found' };
-		const resuming = context.resuming === true || current.state === 'deleting';
+		// `resuming` tracks the *stored* state, not the caller's intent: only a candidate
+		// already fenced as `deleting` may have lost its object, so only that one may be
+		// swept with `from: ['deleting']`. `resume()` hands over `eligible` candidates too,
+		// and deriving this from `context.resuming` let them skip the fence entirely — the
+		// CAS matched zero rows, the delete went ahead anyway, and the row stayed `eligible`
+		// forever afterwards.
+		const resuming = current.state === 'deleting';
 		if (!resuming && current.state !== 'eligible') {
 			return { action: 'cancelled', reason: `state:${current.state}` };
 		}
@@ -586,7 +622,8 @@ export function createBlobGc(options) {
 
 		// Identity check: an object rewritten since observation is a different object. It is
 		// cancelled rather than deleted, which is what protects a rebuilt file (G03).
-		if (candidate.objectVersion && head.version && candidate.objectVersion !== head.version) {
+		const objectVersion = current.objectVersion ?? candidate.objectVersion ?? head.version ?? null;
+		if (objectVersion && head.version && objectVersion !== head.version) {
 			await store.transitionCandidate({
 				workspaceId, digest,
 				from: resuming ? ['deleting'] : ['eligible'], to: 'cancelled',
@@ -616,7 +653,10 @@ export function createBlobGc(options) {
 
 		// Verified recovery copy first: a delete without one cannot be undone, and the task
 		// book requires "永久删除前保留经过恢复验证的副本".
-		let recoveryPath = current.recoveryPath ?? null;
+		// A copy taken before the lock was acquired is reused here rather than repeated: the
+		// 512 MiB download is the expensive part and it does not need the lock, only the
+		// reference re-check that follows it does.
+		let recoveryPath = current.recoveryPath ?? candidate.recoveryPath ?? null;
 		if (!recoveryPath) {
 			const target = join(orThrow(settings.recoveryDirectory), workspaceId, digest);
 			try {
@@ -639,10 +679,13 @@ export function createBlobGc(options) {
 			workspaceId, digest,
 			from: resuming ? ['deleting'] : ['eligible'], to: 'deleting',
 			reason: 'guarded', recoveryPath,
-			objectVersion: candidate.objectVersion ?? head.version ?? null,
+			objectVersion,
 			runId: run?.runId ?? null, updatedMs: nowMs,
 		});
-		if (!fenced && !resuming) return { action: 'cancelled', reason: 'state-conflict' };
+		// The fence must always commit. A resumed `deleting` row still needs its CAS to
+		// match, otherwise the recovery path and run id were never written and a concurrent
+		// collector owns this candidate.
+		if (!fenced) return { action: 'cancelled', reason: 'state-conflict' };
 
 		// Final reference check after the fence: a writer that registered an intent while the
 		// copy was being made cancels the delete instead of losing its object.
@@ -657,7 +700,7 @@ export function createBlobGc(options) {
 
 		let deletion;
 		try {
-			deletion = await source.deleteExact(digest, candidate.objectVersion ?? head.version ?? null);
+			deletion = await source.deleteExact(digest, objectVersion);
 		} catch (error) {
 			await store.transitionCandidate({
 				workspaceId, digest, from: ['deleting'], to: 'failed',

@@ -188,6 +188,8 @@ export async function drainOutbox({
 			}
 			processed += 1;
 			const answer = await commit(operation);
+			// `commit` answers with the text it sent as well as the HTTP exchange; the receipt
+			// needs it so the local base document moves with the accepted version.
 			const classification = classifyCommit(answer);
 			if (classification.outcome === 'committed') {
 				await applyCommitReceipt({
@@ -309,16 +311,21 @@ export function createLeaseManager({ store, writerId, now = Date.now, durationMs
 		writerId,
 		async acquire() {
 			const at = now();
-			const readTransaction = store.database.transaction(['leases'], 'readwrite');
-			const existing = await requestResult(readTransaction.objectStore('leases').get(key));
+			// Read and write in ONE `readwrite` transaction. Two separate transactions left the
+			// classic time-of-check/time-of-use window: two tabs could both read "expired" and
+			// both write themselves in, then drain the same outbox.
+			const transaction = store.database.transaction(['leases'], 'readwrite');
+			const leases = transaction.objectStore('leases');
+			const existing = await requestResult(leases.get(key));
 			const holder = existing?.holder;
 			const expired = !existing || existing.expiresMs <= at;
 			if (!expired && holder !== writerId) {
+				// Abort rather than commit an empty transaction, so the check releases its lock.
+				transaction.abort();
 				return { acquired: false, holder, expiresMs: existing.expiresMs };
 			}
 			const expiresMs = at + durationMs;
-			const transaction = store.database.transaction(['leases'], 'readwrite');
-			transaction.objectStore('leases').put({ key, holder: writerId, expiresMs, acquiredMs: at });
+			leases.put({ key, holder: writerId, expiresMs, acquiredMs: at });
 			await new Promise((resolve, reject) => {
 				transaction.oncomplete = () => resolve();
 				transaction.onerror = () => reject(transaction.error);

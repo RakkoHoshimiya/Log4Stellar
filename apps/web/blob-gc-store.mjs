@@ -231,6 +231,34 @@ export async function readBlobGcWorkspaceCatalog(pool, { managed = false } = {})
 }
 
 /**
+ * Workspaces whose source tenant still holds objects after a move.
+ *
+ * A completed move copies the workspace into the target tenant and keeps the source objects
+ * on purpose (the documented rollback contract), but nothing ever looked at them again: the
+ * catalog above only knows the *current* tenant, so those bytes are invisible to collection
+ * forever. This is the read half of that cleanup — `(workspace_id, source_tenant_id)` pairs
+ * from `managed_workspace_moves` where `source_cleaned_ms` is still null.
+ */
+export async function readMovedWorkspaceCleanupCandidates(pool, { limit = 100 } = {}) {
+	const { rows: [shape] } = await pool.query("SELECT to_regclass('log4stellar.managed_workspace_moves') IS NOT NULL AS present");
+	if (!shape.present) return [];
+	const { rows } = await pool.query(`
+		SELECT m.id AS move_id, m.workspace_id, m.source_tenant_id, m.target_tenant_id, m.moved_at
+		FROM log4stellar.managed_workspace_moves m
+		WHERE m.source_cleaned_ms IS NULL
+		ORDER BY m.moved_at
+		LIMIT $1
+	`, [limit]);
+	return rows.map(row => ({
+		moveId: row.move_id,
+		workspaceId: row.workspace_id,
+		sourceTenantId: row.source_tenant_id,
+		targetTenantId: row.target_tenant_id,
+		movedAt: row.moved_at,
+	}));
+}
+
+/**
  * The collector's PostgreSQL access.
  *
  * @param {import('pg').Pool} pool a pool already pointed at the storage database.
@@ -353,8 +381,9 @@ export function createBlobGcStore(pool, { migrate = true, workspaceCatalog } = {
 		);
 	}
 
-	async function findCandidate(workspaceId, digest) {
-		const { rows } = await query(
+	async function findCandidate(workspaceId, digest, { connection } = {}) {
+		const run = connection ? (text, parameters) => connection.query(text, parameters) : query;
+		const { rows } = await run(
 			`SELECT * FROM ${blobGcTables.candidates} WHERE workspace_id = $1 AND digest = $2`,
 			[workspaceId, digest],
 		);
@@ -404,8 +433,9 @@ export function createBlobGcStore(pool, { migrate = true, workspaceCatalog } = {
 	 * candidate was not in one of the expected states — which is how a concurrent sweep
 	 * loses the race and does nothing, instead of deleting twice.
 	 */
-	async function transitionCandidate({ workspaceId, digest, from, to, reason, recoveryPath, lastError, objectVersion, runId, updatedMs }) {
-		const { rows } = await query(
+	async function transitionCandidate({ workspaceId, digest, from, to, reason, recoveryPath, lastError, objectVersion, runId, updatedMs, connection }) {
+		const run = connection ? (text, parameters) => connection.query(text, parameters) : query;
+		const { rows } = await run(
 			`UPDATE ${blobGcTables.candidates} SET
 				state = $4,
 				reason = COALESCE($5, reason),

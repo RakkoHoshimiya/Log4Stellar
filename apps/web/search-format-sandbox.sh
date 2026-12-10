@@ -11,15 +11,27 @@ job=$(mktemp -d "${TMPDIR:-/tmp}/log4stellar-search.XXXXXXXX")
 stdin="$job/input"
 container="${job##*/}"
 oci=(/usr/bin/docker --host "$LOG4STELLAR_SEARCH_OCI_SOCKET")
-trap '"${oci[@]}" rm -f "$container" >/dev/null 2>&1 || true; rm -rf -- "$job"' EXIT
+# `TERM` has to reach the EXIT trap: the caller kills the process group, and a plain
+# `exit 143` left the container running and the job directory (holding up to 24 MiB of
+# the user's file) on disk.
+cleanup() {
+	"${oci[@]}" rm -f "$container" >/dev/null 2>&1 || true
+	rm -rf -- "$job"
+}
+trap cleanup EXIT
 trap 'exit 143' TERM INT
-head -c 25165825 > "$stdin"
+# `head -c N+1` then a size check, so an over-long upload is detected rather than truncated.
+head -c 25165825 | cat > "$stdin"
 test "$(stat -c %s "$stdin")" -le 25165824
 if [[ "$mode" = ocr-pdf ]]; then
 	mv "$stdin" "$job/input.pdf"
 else
 	mv "$stdin" "$job/input.$mode"
 fi
+# The reader's stdout is capped *inside* the pipeline. Redirecting to a host file let a
+# hostile document fill `/tmp` before `head -c` ever ran, because the redirect target was
+# opened by this shell and the container's `--ulimit fsize` does not cover it.
+set +o pipefail
 /usr/bin/timeout --kill-after=1s 14s "${oci[@]}" run --rm --name "$container" --pull never \
 	--network none --read-only --cap-drop ALL --security-opt no-new-privileges \
 	--pids-limit 64 --memory 512m --cpus 1 --ulimit fsize=16777216:16777216 --ulimit core=0:0 \
@@ -42,5 +54,12 @@ fi
 			test -s input.pdf
 			pdftotext -f 1 -l 40 -enc UTF-8 -layout input.pdf -
 		fi
-	' bash "$mode" > "$job/text"
-head -c 49152 "$job/text"
+	' bash "$mode" | head -c 49152 > "$job/text"
+producer=${PIPESTATUS[0]}
+set -o pipefail
+# 141 is SIGPIPE: `head` closed the pipe because the cap was reached, which is the
+# truncation working as intended. Any other non-zero status is a real reader failure.
+if [[ "$producer" -ne 0 && "$producer" -ne 141 ]]; then
+	exit "$producer"
+fi
+cat "$job/text"

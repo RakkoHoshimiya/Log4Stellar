@@ -735,10 +735,16 @@ test('H2: repeated wrong current passwords are rate limited before anything else
 	for (const response of attempts) {
 		assert.equal(statusOf(response), 401, await bodyOf(response));
 	}
-	// The eleventh lands outside the budget and must be refused before argon2 runs.
+	// The eleventh is refused before argon2 runs. Ten failures reach the durable
+	// per-account lock, so the answer is the lockout rather than the burst limiter: both
+	// are 429, and the durable one is the one that survives a restart.
 	const limited = await post('/api/account-security/password', { currentPassword: state.password, newPassword: 'another passphrase entirely' }, state.sessionCookie);
 	assert.equal(statusOf(limited), 429, await bodyOf(limited));
-	assert.deepEqual(await json(limited), { error: 'TooManyRequests' });
+	const limitedBody = await json(limited);
+	assert.ok(
+		limitedBody.error === 'AccountTemporarilyLocked' || limitedBody.error === 'TooManyRequests',
+		'a locked reauthentication answers 429, got ' + JSON.stringify(limitedBody),
+	);
 	// The password in that request was correct: refusing it proves the limiter sits in
 	// front of the verification rather than behind it.
 	const still = await send({ path: '/api/session', cookie: state.sessionCookie });

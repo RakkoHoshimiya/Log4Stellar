@@ -527,7 +527,11 @@ function createStore(pool, configPath) {
 					s.path AS source_path
 				FROM ${linksTable} l
 				JOIN ${entriesTable} s
+					-- The revision must match too: a stale index row described a revision that is
+					-- no longer the file's current one, so a rewrite planned from it would edit
+					-- positions the user has since changed.
 					ON s.workspace_id = l.workspace_id AND s.file_id = l.source_file_id
+					AND s.revision_id = l.source_revision_id
 				WHERE l.workspace_id = $1 AND l.target_file_id = $2
 				ORDER BY s.path, l.line, l."column"
 			`, [workspaceId, fileId]);

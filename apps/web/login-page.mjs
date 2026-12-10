@@ -28,13 +28,17 @@ export function webColorScheme(cookie) {
 }
 
 export function loginPage(locale, notice, scheme, switching) {
-	const [title, username, password, invalid, limited, expired, switchAccount, forbidden] = translations[locale] ?? translations.en;
-	const { unavailable } = authFeedback[locale] ?? authFeedback.en;
+	// `locale` reaches the markup as `<html lang="…">`, so it is normalised to a language
+	// the page actually ships: a raw value (or `toString`, which is a prototype key rather
+	// than a translation) would either inject an attribute or throw on destructuring.
+	const language = Object.hasOwn(translations, locale) ? locale : 'en';
+	const [title, username, password, invalid, limited, expired, switchAccount, forbidden] = translations[language];
+	const { unavailable } = Object.hasOwn(authFeedback, language) ? authFeedback[language] : authFeedback.en;
 	const message = { invalid, limited, expired, forbidden, unavailable }[notice];
 	const heading = switching ? switchAccount : title;
 	const invalidFields = notice === 'invalid' ? ' aria-invalid="true" aria-describedby="login-notice"' : '';
 	return `<!doctype html>
-<html lang="${locale}">
+<html lang="${language}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -186,13 +190,14 @@ ${message ? `<p class="notice" id="login-notice" role="alert">${message}</p>` : 
  * it was, so the page never tells an attacker that a recovery code was tried.
  */
 export function secondFactorPage(locale, notice, scheme) {
-	const entries = translations[locale] ?? translations.en;
+	const language = Object.hasOwn(translations, locale) ? locale : 'en';
+	const entries = translations[language];
 	const [, , , , , , , , title, codeLabel, codeInvalid, recoveryLabel, instruction] = entries;
-	const { unavailable, reused } = authFeedback[locale] ?? authFeedback.en;
+	const { unavailable, reused } = Object.hasOwn(authFeedback, language) ? authFeedback[language] : authFeedback.en;
 	const message = { invalid: codeInvalid, limited: entries[4], unavailable, reused }[notice];
 	const resolved = webColorScheme(scheme);
 	const panel = `<!doctype html>
-<html lang="${locale}">
+<html lang="${language}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

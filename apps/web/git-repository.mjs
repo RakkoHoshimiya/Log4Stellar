@@ -11,6 +11,7 @@
 import { spawn } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat, writeFile, readFile } from 'node:fs/promises';
+import { mkdtempSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,8 +31,24 @@ const pinnedConfig = Object.freeze([
 	// pin `core.sshCommand` would be a "run any command as the service" primitive
 	// on the next fetch. The credential path appends its own `core.sshCommand`
 	// later, and a later `-c` wins.
-	['core.sshCommand', 'ssh'],
+	// `-F /dev/null` drops ~/.ssh/config; `HOME` is redirected separately, so the
+	// service account's keys and proxy commands are never read at all.
+	['core.sshCommand', 'ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'],
 	['http.sslVerify', 'true'],
+	// Every remaining way a repository's own config could run a program. Without
+	// these pins a `.gitattributes` carrying `filter.x.clean = !…` executes during a
+	// plain `git status`, and a `credential.helper` set on the checkout runs on the
+	// next fetch — both reachable by anyone who can commit to the linked worktree.
+	['credential.helper', ''],
+	['core.askPass', ''],
+	['core.attributesFile', '/dev/null'],
+	['core.gitProxy', ''],
+	['diff.external', ''],
+	['sequence.editor', 'cat'],
+	['gc.auto', '0'],
+	['protocol.ext.allow', 'never'],
+	['protocol.file.allow', 'user'],
+	['submodule.recurse', 'false'],
 ]);
 
 const defaultTimeoutMs = 60_000;
@@ -110,9 +127,14 @@ export function gitEnvironment(extra = {}) {
 		// Never prompt: a prompt would sit on the socket until the timeout fires.
 		GIT_TERMINAL_PROMPT: '0',
 		SSH_ASKPASS_REQUIRE: 'never',
-		// Ignore /etc/gitconfig and the service account's own dotfiles.
+		// Ignore /etc/gitconfig and the service account's own dotfiles. `HOME` is
+		// redirected at the caller because OpenSSH falls back to `getpwuid()` — and so
+		// to the service account's `~/.ssh/config` and private keys — when `HOME` is
+		// simply absent.
+		HOME: extra.HOME ?? emptyHomeDirectory(),
 		GIT_CONFIG_NOSYSTEM: '1',
 		GIT_ATTR_NOSYSTEM: '1',
+		GIT_CONFIG_GLOBAL: '/dev/null',
 	};
 }
 
@@ -123,6 +145,19 @@ export function gitEnvironment(extra = {}) {
 export async function gitArgumentGuards() {
 	const hooks = await gitHooksDirectory();
 	return [...pinnedConfig, ['core.hooksPath', hooks]];
+}
+
+/**
+ * A real but empty directory used as `HOME`, so OpenSSH never falls back to
+ * `getpwuid()`'s home and reads the service account's own `~/.ssh`.
+ */
+let emptyHome;
+function emptyHomeDirectory() {
+	if (!emptyHome) {
+		emptyHome = mkdtempSync(join(tmpdir(), 'l4s-git-home-'));
+		removeOnExit(emptyHome);
+	}
+	return emptyHome;
 }
 
 /** Builds the argv array. Exported so tests can assert the `-c` guards are present. */
@@ -137,12 +172,13 @@ export async function gitArgv(args, config = []) {
 }
 
 export class GitRunResult {
-	constructor({ code, signal, stdout, stderr, timedOut, argv }) {
+	constructor({ code, signal, stdout, stderr, timedOut, overflowed = false, argv }) {
 		this.code = code;
 		this.signal = signal;
 		this.stdout = stdout;
 		this.stderr = stderr;
 		this.timedOut = timedOut;
+		this.overflowed = overflowed;
 		this.argv = argv;
 	}
 }
@@ -163,6 +199,9 @@ export async function runGit(args, { cwd, env = {}, config = [], timeoutMs = def
 				env: gitEnvironment(env),
 				stdio: ['ignore', 'pipe', 'pipe'],
 				windowsHide: true,
+				// Own process group, so a timeout can take the `ssh` / `git-remote-https`
+				// helper down with git instead of leaving it holding the socket.
+				detached: process.platform !== 'win32',
 			});
 		} catch (error) {
 			reject(gitError('GitUnavailable'));
@@ -177,10 +216,26 @@ export async function runGit(args, { cwd, env = {}, config = [], timeoutMs = def
 		let outBytes = 0;
 		let errBytes = 0;
 		let timedOut = false;
+		let overflowed = false;
 		let settled = false;
+		const killGroup = () => {
+			try {
+				if (process.platform !== 'win32' && child.pid) {
+					process.kill(-child.pid, 'SIGKILL');
+					return;
+				}
+			} catch {
+				// The group is already gone; fall through to the single-process kill.
+			}
+			try {
+				child.kill('SIGKILL');
+			} catch {
+				// Nothing left to kill.
+			}
+		};
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill('SIGKILL');
+			killGroup();
 		}, Math.max(1, Math.min(timeoutMs, 600_000)));
 		if (typeof timer.unref === 'function') {
 			timer.unref();
@@ -189,13 +244,21 @@ export async function runGit(args, { cwd, env = {}, config = [], timeoutMs = def
 			outBytes += chunk.length;
 			if (outBytes <= maxOutputBytes) {
 				out.push(chunk);
+				return;
 			}
+			// Silently dropping the tail used to hand a truncated status/log back as a
+			// success, which the parsers then mis-read. Overflow is a failure.
+			overflowed = true;
+			killGroup();
 		});
 		child.stderr.on('data', chunk => {
 			errBytes += chunk.length;
 			if (errBytes <= maxOutputBytes) {
 				err.push(chunk);
+				return;
 			}
+			overflowed = true;
+			killGroup();
 		});
 		const finish = (result) => {
 			if (settled) {
@@ -214,11 +277,12 @@ export async function runGit(args, { cwd, env = {}, config = [], timeoutMs = def
 			reject(error?.code === 'ENOENT' ? gitError('GitUnavailable') : gitError('GitFailed'));
 		});
 		child.on('close', (code, signal) => finish(new GitRunResult({
-			code: code ?? (signal ? 1 : 0),
+			code: overflowed ? 1 : (code ?? (signal ? 1 : 0)),
 			signal,
 			stdout: Buffer.concat(out).toString('utf8'),
 			stderr: Buffer.concat(err).toString('utf8'),
 			timedOut,
+			overflowed,
 			argv,
 		})));
 	});
@@ -376,8 +440,18 @@ export async function readCommitFiles(handle, commit, limit = 2000) {
 	}
 	const parts = result.stdout.split('\x00').filter(part => part !== '');
 	const files = [];
-	for (let index = 0; index + 1 < parts.length && files.length < limit; index += 2) {
-		files.push({ status: parts[index], path: parts[index + 1] });
+	// `-z` emits `status\0path\0` for an ordinary change but `status\0oldPath\0newPath\0`
+	// for a rename or a copy. Reading two fields per entry desynchronises the whole
+	// list as soon as one `R100` appears, so the status decides the stride.
+	for (let index = 0; index + 1 < parts.length && files.length < limit;) {
+		const status = parts[index];
+		if (/^[RC]/.test(status) && index + 2 < parts.length) {
+			files.push({ status, from: parts[index + 1], path: parts[index + 2] });
+			index += 3;
+			continue;
+		}
+		files.push({ status, path: parts[index + 1] });
+		index += 2;
 	}
 	return files;
 }
@@ -598,8 +672,10 @@ export async function withRemoteCredential(credential, work, { knownHosts, tlsCa
 				const contents = await readFile(knownHosts).catch(() => { throw gitError('RemoteAuthenticationFailed'); });
 				await writeFile(pins, contents, { mode: 0o600 });
 			}
-			const sshCommand = ['ssh', '-i', keyPath, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
-				'-o', 'StrictHostKeyChecking=' + (knownHosts ? 'yes' : 'accept-new'), '-o', 'UserKnownHostsFile=' + pins].join(' ');
+			// `core.sshCommand` is run by `/bin/sh -c`, so each path is single-quoted.
+			// Without that a TMPDIR containing a space or a quote rewrites the command.
+			const sshCommand = ['ssh', '-F', '/dev/null', '-i', shellQuote(keyPath), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+				'-o', 'StrictHostKeyChecking=' + (knownHosts ? 'yes' : 'accept-new'), '-o', 'UserKnownHostsFile=' + shellQuote(pins)].join(' ');
 			// Later `-c` wins over the earlier one, so this replaces the pinned `ssh`.
 			return await work({ config: [...config, ['core.sshCommand', sshCommand]], env: {} });
 		}
@@ -607,6 +683,11 @@ export async function withRemoteCredential(credential, work, { knownHosts, tlsCa
 	} finally {
 		await cleanup();
 	}
+}
+
+/** POSIX single-quote quoting for the one string git hands to `/bin/sh -c`. */
+export function shellQuote(value) {
+	return "'" + String(value).replace(/'/g, `'\\''`) + "'";
 }
 
 function normalizePrivateKey(secret) {
@@ -626,13 +707,21 @@ export async function fetchRemote(handle, { url, credential, timeoutMs = default
 		httpsUsername,
 		allowFile,
 		timeoutMs,
-		args: ['fetch', '--prune', '--no-tags', url, remoteRefspec],
+		// The `--` ends option parsing: a remote that slips past `parseGitRemote`
+		// still cannot become `--upload-pack=…`.
+		args: ['fetch', '--prune', '--no-tags', '--', url, remoteRefspec],
 	});
 }
 
 async function runRemote(handle, { url, credential, args, timeoutMs, allowFile, knownHosts, tlsCaFile, httpsUsername }) {
 	return withRemoteCredential(credential, async extra => {
-		const env = { ...extra.env, GIT_ALLOW_PROTOCOL: gitAllowedProtocols({ allowFile }) };
+		// `parseGitRemote` accepts a plain-`http` remote only for a loopback host, so the
+		// transport allow-list has to accept it too: it never did, and every such fetch failed
+		// at run time with a protocol error instead of the credential round trip it exists for.
+		const env = { ...extra.env, GIT_ALLOW_PROTOCOL: gitAllowedProtocols({
+			allowFile,
+			allowLoopbackHttp: typeof url === 'string' && /^http:\/\//i.test(url),
+		}) };
 		const result = await runGit(args, { cwd: handle.path, env, config: extra.config, timeoutMs });
 		if (result.code !== 0) {
 			throw classifyRemoteFailure(result, { remoteUrl: url, localPath: handle.path });
@@ -643,9 +732,12 @@ async function runRemote(handle, { url, credential, args, timeoutMs, allowFile, 
 
 export async function readRemoteHead(handle, { url, branch, credential, timeoutMs, allowFile, knownHosts, tlsCaFile, httpsUsername }) {
 	return withRemoteCredential(credential, async extra => {
-		const result = await runGit(['ls-remote', '--heads', url, 'refs/heads/' + branch], {
+		const result = await runGit(['ls-remote', '--heads', '--', url, 'refs/heads/' + branch], {
 			cwd: handle.path,
-			env: { ...extra.env, GIT_ALLOW_PROTOCOL: gitAllowedProtocols({ allowFile }) },
+			env: { ...extra.env, GIT_ALLOW_PROTOCOL: gitAllowedProtocols({
+				allowFile,
+				allowLoopbackHttp: typeof url === 'string' && /^http:\/\//i.test(url),
+			}) },
 			config: extra.config,
 			timeoutMs,
 		});
@@ -676,9 +768,12 @@ export async function pushBranch(handle, { url, branch, commit = 'HEAD', expecte
 		}
 	}
 	return withRemoteCredential(credential, async extra => {
-		const result = await runGit(['push', '--porcelain', url, commit + ':refs/heads/' + branch], {
+		const result = await runGit(['push', '--porcelain', '--', url, commit + ':refs/heads/' + branch], {
 			cwd: handle.path,
-			env: { ...extra.env, GIT_ALLOW_PROTOCOL: gitAllowedProtocols({ allowFile }) },
+			env: { ...extra.env, GIT_ALLOW_PROTOCOL: gitAllowedProtocols({
+				allowFile,
+				allowLoopbackHttp: typeof url === 'string' && /^http:\/\//i.test(url),
+			}) },
 			config: extra.config,
 			timeoutMs,
 		});

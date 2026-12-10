@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Limit a converter to its job directory and the immutable toolchain."""
+import contextlib
 import ctypes as c
 import errno
 import os
@@ -61,6 +62,11 @@ def deny_syscalls():
             'ptrace', 'process_vm_readv', 'process_vm_writev', 'pidfd_open', 'pidfd_getfd',
             'pidfd_send_signal', 'kill', 'tkill', 'tgkill', 'rt_sigqueueinfo', 'rt_tgsigqueueinfo',
             'mount', 'umount2', 'pivot_root', 'setns', 'unshare', 'open_by_handle_at',
+            # Without these two the file-execute denial on the job directory is decorative:
+            # `memfd_create` + `execveat(AT_EMPTY_PATH)` runs an ELF that was never a file on
+            # disk, so Landlock never has a path to deny. `userfaultfd` is excluded for the
+            # same class of reasons (it is a known primitive for timing and page games).
+            'memfd_create', 'execveat', 'userfaultfd',
         ):
             number = library.seccomp_syscall_resolve_name(name.encode())
             if number >= 0 and library.seccomp_rule_add(filter_context, deny, number, 0):
@@ -104,10 +110,18 @@ def isolate(job):
     finally:
         os.close(handle)
 
+CONVERSION_ROOT = Path('/data/cache')
+
+
 def main():
     job = Path(sys.argv[1]).resolve(strict=True)
     if not job.is_dir() or job == Path('/'):
         raise ValueError('Invalid conversion task directory')
+    # The job directory is the one subtree the sandbox grants read/write to. Anything outside
+    # `/data/cache` (the web root, the config directory, the backup key) must never be that
+    # subtree, or a caller that passes `pwd` as the job hands the converter the credentials.
+    if CONVERSION_ROOT not in job.parents and CONVERSION_ROOT != job:
+        raise ValueError('Conversion task directory must live under ' + str(CONVERSION_ROOT))
     binary = sys.argv[2]
     if binary not in ('/usr/bin/bash', '/usr/bin/true'):
         raise ValueError('Invalid converter')
@@ -115,6 +129,10 @@ def main():
     resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024**2,) * 2)
     resource.setrlimit(resource.RLIMIT_FSIZE, (100 * 1024**2,) * 2)
     resource.setrlimit(resource.RLIMIT_CPU, (40, 40))
+    # The converter runs as the same uid as the web process, so without a process cap a
+    # hostile document can fork-bomb the whole container instead of just itself.
+    with contextlib.suppress(ValueError, OSError):
+        resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
     os.chdir(job)
     isolate(str(job))
     os.execve(binary, sys.argv[2:], {

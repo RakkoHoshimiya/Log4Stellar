@@ -23,6 +23,7 @@ import {
 	previewCacheControl,
 } from './office-preview-contract.mjs';
 import {
+	assertSourceStillReadable,
 	openPreviewPdf,
 	previewStatus,
 	requestOfficePreview,
@@ -209,6 +210,9 @@ export async function serveOfficePreviewRequest(ctx, workspace, scope) {
 		if (!preview) {
 			throw new WorkspaceError(404, codes.notFound);
 		}
+		// A preview whose source version is gone must not keep serving its old bytes: the
+		// file was deleted or moved to the trash after the conversion.
+		await assertSourceStillReadable({ store: scope.store, workspaceId: scope.workspaceId, preview });
 		if (preview.state === states.evicted) {
 			// The tombstone says the bytes are gone: the client must re-request, which
 			// re-queues the same version (§5 "淘汰后按需重建").
@@ -252,14 +256,25 @@ export async function serveOfficePreviewRequest(ctx, workspace, scope) {
 		try {
 			file = await scope.blobs.open(preview.objectKey, preview.sizeBytes, range ?? undefined);
 		} catch (error) {
-			if (error instanceof WorkspaceError && error.code === 'StorageObjectMissing') {
+			// Both failure shapes mean "the cached bytes are not usable": missing, or present
+			// but truncated / mismatched. Only the first was handled, so a corrupt object
+			// answered 502 forever instead of being rebuilt.
+			if (error instanceof WorkspaceError
+				&& (error.code === 'StorageObjectMissing' || error.code === 'StorageIntegrityMismatch')) {
 				// §5: a missing object behind a ready row is the "淘汰或异常删除后按需重建"
 				// case. Mark the row evicted so the next request re-queues it, and answer 409
 				// instead of a confusing 502.
 				await scope.store.markEvicted(preview.previewId).catch(() => {});
+				// Best effort: a store without `remove` (or an already-gone object) must not
+				// turn the 409 into a 502.
+				await scope.blobs.remove?.(preview.objectKey)?.catch?.(() => {});
 				throw new WorkspaceError(409, codes.notReady);
 			}
 			throw error;
+		}
+		// A row that is read this often must not be the next LRU victim.
+		if (typeof scope.store.touchPreview === 'function') {
+			await scope.store.touchPreview(preview.previewId).catch(() => {});
 		}
 		if (range) {
 			ctx.status = 206;

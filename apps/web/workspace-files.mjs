@@ -83,7 +83,15 @@ async function sendFile(ctx, file, path) {
 	if (range) {
 		ctx.set('Content-Range', `bytes ${range.start}-${range.end}/${file.size}`);
 	}
-	const body = ctx.method === 'HEAD' ? undefined : await file.stream(range);
+	// A failed `stream()` used to skip `file.close()` and leak the handle, which under a
+	// local backend is an open `FileHandle` per failed request.
+	let body;
+	try {
+		body = ctx.method === 'HEAD' ? undefined : await file.stream(range);
+	} catch (error) {
+		await file.close();
+		throw error;
+	}
 	ctx.length = range ? range.end - range.start + 1 : file.size;
 	ctx.status = range ? 206 : 200;
 	if (body) {

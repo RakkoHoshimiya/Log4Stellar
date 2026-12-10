@@ -27,7 +27,13 @@ export async function openManagedAuth(environment = process.env, { serve = false
 	}
 	const storage = JSON.parse(await readFile(environment.LOG4STELLAR_STORAGE_CONFIG, 'utf8'));
 	const profiles = tenantStorageProfiles(storage);
-	const pool = new Pool({ connectionTimeoutMillis: 5000, ...storage.postgres, max: 4 });
+	// The pool default comes *before* the configured values: a hard `max: 4` after them
+	// silently discarded `storage.postgres.max`, and one of the four connections is always
+	// held by the serving lock, so the whole auth path ran on three.
+	const pool = new Pool({ connectionTimeoutMillis: 5000, max: 10, ...storage.postgres });
+	// An idle connection dropped by the server emits `error` on the pool; with no listener
+	// Node treats it as unhandled and the process exits.
+	pool.on('error', error => console.error('Authentication pool connection error', error.code ?? error.name));
 	let servingConnection;
 	try {
 		if (serve) {
@@ -61,9 +67,13 @@ export async function openManagedAuth(environment = process.env, { serve = false
 			},
 			matchesWorkspaceAccount: (userId, authority) => userId.toLowerCase() === authority,
 			async createAccount(username, password) {
+				// Same normalisation as the classic runtime (`auth.mjs`): better-auth's username
+				// plugin looks the account up in lower case, so storing the operator's original
+				// casing made a mixed-case account impossible to sign in to.
+				const handle = username.toLowerCase();
 				const { user } = await auth.api.createUser({
-					body: { name: username, email: username + '@log4stellar.invalid', password, role: 'user',
-						data: { username, displayUsername: username } },
+					body: { name: username, email: handle + '@log4stellar.invalid', password, role: 'user',
+						data: { username: handle, displayUsername: username } },
 				});
 				return user.id;
 			},

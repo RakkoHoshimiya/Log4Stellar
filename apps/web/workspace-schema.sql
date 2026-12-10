@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS log4stellar.storage_file_versions (
 	PRIMARY KEY (workspace_id, file_id, revision_id)
 );
 
+-- Blob GC's reference test asks `WHERE workspace_id = $1 AND sha256 = $2` for every
+-- candidate object; without this index each of those was a sequential scan of every
+-- version in the workspace.
+CREATE INDEX IF NOT EXISTS storage_file_versions_sha256_idx
+	ON log4stellar.storage_file_versions (workspace_id, sha256);
+
 CREATE TABLE IF NOT EXISTS log4stellar.storage_trash (
 	id uuid PRIMARY KEY,
 	workspace_id text NOT NULL REFERENCES log4stellar.storage_workspaces(id),

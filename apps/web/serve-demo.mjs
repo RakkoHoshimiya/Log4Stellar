@@ -57,7 +57,9 @@ const maxUploadBytes = workspaceUploadLimit();
 // Accounts allowed to create tenants (comma separated). Empty means the API cannot create
 // tenants at all and the operator does it with the CLI — the safer default for a deployment
 // that has never thought about who should be allowed to.
-const platformAdminIds = new Set((process.env.LOG4STELLAR_PLATFORM_ADMINS || '').split(',').map(value => value.trim().toLowerCase()).filter(Boolean));
+// Case-sensitive on purpose: `user.id` is a mixed-case random string from better-auth, so
+// folding the configured IDs to lower case made the set match nothing at all.
+const platformAdminIds = new Set((process.env.LOG4STELLAR_PLATFORM_ADMINS || '').split(',').map(value => value.trim()).filter(Boolean));
 const managed = process.env.LOG4STELLAR_MANAGED_TENANTS === '1';
 if (managed && backend !== 'rustfs') {
 	throw new Error('Managed tenants require the RustFS backend.');
@@ -347,3 +349,16 @@ server.listen(port, listenHost, () => console.log(
 	+ ` (probe timeout ${monitoringState.timeoutMs}ms, cache ${monitoringState.cacheMs}ms)`));
 
 server.on('close', () => extendedSearch?.close().catch(error => console.error('Could not close extended search', error.code)));
+
+// The `close` hooks above only run if the server is actually closed. Nothing called
+// `server.close()` on a signal, so `systemctl stop`, `kill` and the supervisor's SIGTERM
+// all skipped every cleanup path and left the pools to the grace period.
+function shutdown(signal) {
+	console.log('Log4Stellar Web Demo received ' + signal + ', closing');
+	const finished = () => process.exit(0);
+	server.close(finished);
+	// Connections that keep the server open past the grace period are destroyed.
+	setTimeout(() => process.exit(0), 10_000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

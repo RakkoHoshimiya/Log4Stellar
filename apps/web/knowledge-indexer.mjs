@@ -20,7 +20,14 @@ import { WorkspaceError, workspaceUploadLimit } from './workspace-contract.mjs';
 /** How many candidate notes the ambiguity report carries for the UI. */
 const maxReportedCandidates = 10;
 
-/** Reads a revision body as UTF-8 text. The revision and the bytes must agree. */
+/**
+ * The most Markdown one note may contribute to the index. The parser is linear in the
+ * input but the input was unbounded: a 512 MiB attachment named `notes.md` was read into
+ * memory whole. The cap keeps a hostile file from turning an index refresh into an OOM.
+ */
+export const maxKnowledgeBodyBytes = 1024 * 1024;
+
+/** Reads a revision body as UTF-8 text, capped at {@link maxKnowledgeBodyBytes}. */
 async function readBody(backend, path, revisionId) {
 	let handle;
 	if (revisionId && typeof backend.openRevision === 'function') {
@@ -31,10 +38,22 @@ async function readBody(backend, path, revisionId) {
 	try {
 		const stream = await handle.stream();
 		const chunks = [];
+		let size = 0;
 		for await (const chunk of stream) {
-			chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+			const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+			size += bytes.length;
+			chunks.push(bytes);
+			if (size > maxKnowledgeBodyBytes) {
+				break;
+			}
 		}
-		return Buffer.concat(chunks).toString('utf8');
+		if (typeof stream.destroy === 'function') {
+			stream.destroy();
+		}
+		const joined = Buffer.concat(chunks);
+		return (joined.length > maxKnowledgeBodyBytes
+			? joined.subarray(0, maxKnowledgeBodyBytes)
+			: joined).toString('utf8');
 	} finally {
 		if (typeof handle.close === 'function') {
 			handle.close();
@@ -511,6 +530,11 @@ export async function applyLinkRewrite(scope, { fileId, newPath, expectedRevisio
 	};
 }
 
+/** The UTF-16 index of `needle` in the code-point array `points`, or -1. */
+function asStringIndex(points, needle, from = 0) {
+	return points.join('').indexOf(needle, from);
+}
+
 function rewriteError(status, code, extra = {}) {
 	const error = new WorkspaceError(status, code);
 	Object.assign(error, extra);
@@ -544,14 +568,31 @@ export function rewriteBody(body, edits) {
 			return null;
 		}
 		const raw = String(edit.raw);
+		const rawPoints = Array.from(raw);
 		const target = String(edit.replacement ?? '');
-		const start = points.slice(offset + opening.length).join('').indexOf(raw);
-		if (start === -1) {
+		const tail = points.slice(offset + opening.length);
+		// A Markdown link is `[label](target)`: searching from the opening bracket finds the
+		// label first, so `[a.md](a.md)` was rewritten to `[new.md](a.md)` — the label changed
+		// and the link it was supposed to update did not. Start after the `](`.
+		let searchFrom = 0;
+		if (edit.kind !== 'wiki') {
+			const closing = tail.findIndex(character => character === ']');
+			if (closing === -1 || tail[closing + 1] !== '(') {
+				return null;
+			}
+			searchFrom = closing + 2;
+		}
+		const found = asStringIndex(tail, raw, searchFrom);
+		if (found === -1) {
 			return null;
 		}
-		const absolute = offset + opening.length + Array.from(points.slice(offset + opening.length).join('').slice(0, start)).length;
+		// `found` is a UTF-16 index into the joined tail; convert back to code points, because
+		// slicing the array with a UTF-16 length mis-splits a surrogate pair (an emoji target)
+		// and drops the closing `)`.
+		const beforeTail = Array.from(tail.join('').slice(0, found));
+		const absolute = offset + opening.length + beforeTail.length;
 		const before = points.slice(0, absolute).join('');
-		const after = points.slice(absolute + raw.length).join('');
+		const after = points.slice(absolute + rawPoints.length).join('');
 		lines[index] = before + target + after;
 	}
 	return lines.join('\n');
