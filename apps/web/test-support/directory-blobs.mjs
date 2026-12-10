@@ -33,7 +33,9 @@ export async function openDirectoryBlobs(_settings, workspaceId, spoolDirectory)
 	}
 
 	return {
-		async put(source, maxBytes) {
+		// `stage`/`upload`/`discard` mirror `openRustfsBlobs`, so the integration tests exercise
+		// the same "write the bytes outside the metadata transaction" path the server uses.
+		async stage(source, maxBytes) {
 			const path = join(spoolDirectory, randomUUID());
 			const hash = createHash('sha256');
 			let size = 0;
@@ -50,20 +52,47 @@ export async function openDirectoryBlobs(_settings, workspaceId, spoolDirectory)
 						callback(null, chunk);
 					},
 				}), createWriteStream(path, { flags: 'wx', mode: 0o600 }));
-				const digest = hash.digest('hex');
-				if (!await checkExisting(digest, size)) {
-					try {
-						await pipeline(createReadStream(path), createWriteStream(object(digest), { flags: 'wx', mode: 0o600 }));
-					} catch (error) {
-						if (error.code !== 'EEXIST') {
-							throw error;
-						}
-						await checkExisting(digest, size);
-					}
+				return { digest: hash.digest('hex'), size, path };
+			} catch (error) {
+				await rm(path, { force: true }).catch(() => {});
+				throw error;
+			}
+		},
+
+		async upload(staged) {
+			const { digest, size, path } = staged;
+			if (await checkExisting(digest, size)) {
+				return { ...staged, created: false };
+			}
+			try {
+				await pipeline(createReadStream(path), createWriteStream(object(digest), { flags: 'wx', mode: 0o600 }));
+			} catch (error) {
+				if (error.code !== 'EEXIST') {
+					throw error;
 				}
-				return { digest, size };
+				await checkExisting(digest, size);
+				return { ...staged, created: false };
+			}
+			return { ...staged, created: true };
+		},
+
+		async discard(staged) {
+			if (staged?.path) {
+				await rm(staged.path, { force: true }).catch(() => {});
+			}
+		},
+
+		async remove(digest) {
+			await rm(object(digest), { force: true }).catch(() => {});
+		},
+
+		async put(source, maxBytes) {
+			const staged = await this.stage(source, maxBytes);
+			try {
+				await this.upload(staged);
+				return { digest: staged.digest, size: staged.size };
 			} finally {
-				await rm(path, { force: true });
+				await this.discard(staged);
 			}
 		},
 

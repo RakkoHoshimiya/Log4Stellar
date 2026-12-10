@@ -318,28 +318,4 @@ export async function trimSnapshots(connection, workspaceId, nowMs = Date.now(),
 	return rowCount;
 }
 
-/**
- * A live snapshot for the same seq can be reused verbatim: a snapshot is immutable and
- * keyed by the head seq it was taken at, so reusing it changes nothing a client sees.
- */
-export async function reusableSnapshot(connection, workspaceId, seq, nowMs = Date.now()) {
-	const { rows } = await connection.query(`
-		SELECT id, workspace_id, seq, entry_count, created_ms, expires_ms
-		FROM ${syncTables.snapshots}
-		WHERE workspace_id = $1 AND seq = $2 AND expires_ms > $3
-		ORDER BY created_ms DESC, id DESC LIMIT 1
-	`, [workspaceId, seq, nowMs]);
-	const row = rows[0];
-	if (!row) {
-		return undefined;
-	}
-	return {
-		snapshotId: row.id,
-		workspaceId: row.workspace_id,
-		seq: Number(row.seq),
-		entryCount: Number(row.entry_count),
-		expiresMs: Number(row.expires_ms),
-	};
-}
-
 export { changeJson, snapshotEntryJson };

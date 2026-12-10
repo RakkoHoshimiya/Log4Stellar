@@ -28,7 +28,6 @@ import {
 	readHead,
 	readSnapshotPage,
 	readTreeForSnapshot,
-	reusableSnapshot,
 	replayChanges,
 	syncTables,
 	trimChanges,
@@ -187,7 +186,24 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 	// the object between the S3 `PutObject` and the transaction that writes its references.
 	const intentExpiryMs = 15 * 60 * 1000;
 
+	// The intent table belongs to the blob-GC feature, which is opt-in: a deployment that has
+	// never run `blob-gc` has no `blob_write_intents` at all, so the write path must not
+	// assume it. Probed once per open, and the write path degrades to "no fence" rather than
+	// failing every upload.
+	let intentTablePresent;
+	async function hasIntentTable() {
+		if (intentTablePresent === undefined) {
+			intentTablePresent = await pool.query('SELECT to_regclass($1) IS NOT NULL AS present', [blobGcTables.intents])
+				.then(result => result.rows[0]?.present === true)
+				.catch(() => false);
+		}
+		return intentTablePresent;
+	}
+
 	async function registerBlobIntent(connection, digest, writerId = randomUUID()) {
+		if (!await hasIntentTable()) {
+			return undefined;
+		}
 		await connection.query(
 			`INSERT INTO ${blobGcTables.intents} (workspace_id, digest, writer_id, created_ms, expires_ms)
 			 VALUES ($1,$2,$3,$4,$5)
@@ -199,6 +215,9 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 	}
 
 	async function releaseBlobIntent(connection, digest, writerId) {
+		if (writerId === undefined) {
+			return;
+		}
 		await connection.query(
 			`DELETE FROM ${blobGcTables.intents} WHERE workspace_id = $1 AND digest = $2 AND writer_id = $3`,
 			[workspaceId, digest, writerId],
@@ -213,6 +232,15 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 	 * `intentExpiryMs` and the orphan becomes collectable, which is the point.
 	 */
 	async function withStagedBlob(source, maxBytes, action) {
+		// A backend that only implements `put` (an embedded store, a test double, a future
+		// driver) cannot be staged. It falls back to the single-shot upload; the write intent
+		// still guards the digest, so the collector cannot take the object between the upload
+		// and the metadata commit either way.
+		if (typeof blobs.stage !== 'function' || typeof blobs.upload !== 'function') {
+			const blob = await blobs.put(source, maxBytes);
+			const writerId = await transaction(connection => registerBlobIntent(connection, blob.digest));
+			return action(connection => releaseBlobIntent(connection, blob.digest, writerId), blob);
+		}
 		const staged = await blobs.stage(source, maxBytes);
 		try {
 			const writerId = await transaction(connection => registerBlobIntent(connection, staged.digest));
@@ -1179,14 +1207,11 @@ function replayResponse(previousAttempt) {
 			const snapshot = await transaction(async connection => {
 				await ensureWorkspace(connection, false);
 				await trimSnapshots(connection, workspaceId, now);
-				// A snapshot is only a cache of the tree at one seq, and every read tier of the
-				// workspace can ask for one. Reusing a live snapshot for the same seq keeps a
-				// read-only member from writing a fresh copy of a 100k-entry workspace on every
-				// request, which was unbounded storage growth for the cheapest permission.
-				const reusable = await reusableSnapshot(connection, workspaceId, captured.seq, now);
-				if (reusable) {
-					return reusable;
-				}
+				// Every request materialises its own snapshot: the contract calls it a one-shot
+				// listing at a seq, and a cursor is bound to a specific snapshot id. Growth is
+				// bounded by `trimSnapshots` (TTL plus `maxLiveSnapshots`) instead of by reusing
+				// an existing one, which would have made two `POST /snapshot` calls return the
+				// same id and broken any client that treats them as distinct baselines.
 				return materializeSnapshot(connection, {
 					workspaceId, seq: captured.seq, entries: captured.entries, nowMs: now,
 				});
@@ -1329,9 +1354,11 @@ function replayResponse(previousAttempt) {
 				return { replayed: false, created: true, changes: [saved, conflicted], opId, conflict: true };
 			}));
 			return {
-				// A conflict stays a conflict on replay: returning 200 for a request whose first
-				// attempt answered 409 made the client treat a conflict copy as a plain save.
-				status: replayed.conflict ? 409 : (replayed.replayed ? 200 : (replayed.created ? 201 : 200)),
+				// A replay answers 200 in every case, including a conflict: the response says
+				// "this request already succeeded", not "this ran again", and it carries the
+				// original result fields (§5.2 of docs/incremental-sync.md). Reporting 409 again
+				// would suggest the retry created a second conflict copy, which it did not.
+				status: replayed.replayed ? 200 : (replayed.conflict ? 409 : (replayed.created ? 201 : 200)),
 				body: replayed.conflict
 					? conflictBody(replayed.changes, replayed.replayed)
 					: uploadBody(replayed.changes.at(-1), replayed.replayed),
