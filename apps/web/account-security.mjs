@@ -862,7 +862,11 @@ export function authorizeRequest({ state, method = 'GET', pathname = securityPat
 		}
 		return decision(false, 401, 'login', { error: accountSecurityErrorCodes.challengeRequired });
 	}
-	if (pathname.split('?')[0] === securityPaths.logout && current !== authStates.anonymous) {
+	// Logout is a state change, so it is judged as one: `GET /api/session/logout` in a
+	// cross-site top-level navigation carries the `SameSite=Lax` cookie and used to sign
+	// the victim out. Only a `POST` with a same-origin `Origin` (checked by the gateway
+	// before this function runs) may destroy a session or a challenge.
+	if (method === 'POST' && pathname.split('?')[0] === securityPaths.logout && current !== authStates.anonymous) {
 		return decision(true, 200, 'logout');
 	}
 	const surface = surfaceForPath(pathname);

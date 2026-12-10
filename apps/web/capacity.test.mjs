@@ -292,16 +292,18 @@ test('temporary entries inside the grace window are kept', () => {
 	assert.equal(plan.decisions.find(entry => entry.path === '/tmp/l4s-preview-now').protecting, 'within-grace');
 });
 
-test('logs are reclaimed by count first and by age second', () => {
+test('an over-age log is reclaimable regardless of its place in the count budget', () => {
+	// The documented rule is "超过 logMaxAgeMs 无论数量如何均可回收". Applying the count budget
+	// first kept the newest twelve logs forever, even when they were years old.
 	const entries = Array.from({ length: retentionPolicy.keepLogs + 2 }, (unused, index) => ({
 		path: `/logs/build-${index}.log`,
 		category: 'log',
 		bytes: mib,
 		modifiedMs: index * day,
 	}));
-	const plan = planReclaim({ now: 100 * day, entries });
-	assert.equal(plan.reclaimable.length, 2);
-	for (const entry of plan.reclaimable) {
+	const stale = planReclaim({ now: 100 * day, entries });
+	assert.equal(stale.reclaimable.length, entries.length);
+	for (const entry of stale.reclaimable) {
 		assert.equal(entry.reason, 'exceeded-log-age');
 	}
 	const recent = planReclaim({
@@ -315,6 +317,22 @@ test('logs are reclaimed by count first and by age second', () => {
 	});
 	assert.equal(recent.reclaimable.length, 1);
 	assert.equal(recent.reclaimable[0].reason, 'exceeded-log-count');
+});
+
+test('the log count budget applies per directory, not across the whole log set', () => {
+	// One busy directory used to consume the entire allowance, making every quiet
+	// directory's most recent log reclaimable.
+	const entries = [];
+	for (let index = 0; index < retentionPolicy.keepLogs + 3; index += 1) {
+		entries.push({ path: `/logs/busy/busy-${index}.log`, category: 'log', bytes: mib, modifiedMs: Date.now() - index * 1000 });
+	}
+	for (let index = 0; index < 3; index += 1) {
+		entries.push({ path: `/logs/quiet/quiet-${index}.log`, category: 'log', bytes: mib, modifiedMs: Date.now() - (100 + index) * 1000 });
+	}
+	const plan = planReclaim({ now: Date.now(), entries });
+	const quiet = plan.reclaimable.filter(entry => entry.path.startsWith('/logs/quiet/'));
+	assert.deepEqual(quiet, [], 'a quiet directory inside its own budget keeps its logs');
+	assert.equal(plan.reclaimable.filter(entry => entry.path.startsWith('/logs/busy/')).length, 3);
 });
 
 test('a fresh build output directory is kept, a stale one is reclaimable', () => {
@@ -433,10 +451,12 @@ test('a real directory tree is planned and reclaimed without touching anything e
 		entries.push({ path, category, bytes: info.size, modifiedMs: info.mtimeMs, active: path === active });
 	}
 	const plan = planReclaim({ now: Date.now(), entries, diskFreeBytes: 30 * gib });
-	// Nothing is reclaimable yet: the active release is protected, the second release is inside
-	// the budget of two, the recent log is inside the count budget, and the temporary entry is
-	// inside its grace window.
-	assert.deepEqual(plan.reclaimable.map(entry => entry.path), []);
+	// The stale log is the only reclaimable entry: an over-age log goes regardless of the count
+	// budget (the documented rule), while the active release is protected, the second release is
+	// inside the budget of two, the recent log is inside the count budget, and the temporary
+	// entry is inside its grace window.
+	assert.deepEqual(plan.reclaimable.map(entry => entry.path), [staleLog]);
+	assert.equal(plan.reclaimable[0].reason, 'exceeded-log-age');
 	assert.deepEqual(plan.problems, []);
 	assert.equal(plan.decisions.find(entry => entry.path === active).protecting, 'active');
 	assert.equal(plan.decisions.find(entry => entry.path === runningTemp).protecting, 'within-grace');

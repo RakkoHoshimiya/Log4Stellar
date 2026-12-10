@@ -55,6 +55,12 @@ ALTER TABLE log4stellar.storage_changes ADD COLUMN IF NOT EXISTS base_revision u
 CREATE UNIQUE INDEX IF NOT EXISTS storage_changes_idempotency_idx
 	ON log4stellar.storage_changes (workspace_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS storage_changes_created_idx ON log4stellar.storage_changes (workspace_id, created_ms);
+-- Blob GC asks "is this digest referenced by a recent change?" once per object, and the
+-- conflict lookup filters on `conflict_path`; neither was indexed, so both scanned.
+CREATE INDEX IF NOT EXISTS storage_changes_sha256_idx
+	ON log4stellar.storage_changes (workspace_id, sha256, created_ms) WHERE sha256 IS NOT NULL;
+CREATE INDEX IF NOT EXISTS storage_changes_conflict_idx
+	ON log4stellar.storage_changes (workspace_id, conflict_path, seq DESC) WHERE kind = 'file.conflicted';
 CREATE INDEX IF NOT EXISTS storage_changes_path_idx ON log4stellar.storage_changes (workspace_id, path, seq DESC);
 CREATE INDEX IF NOT EXISTS storage_changes_op_idx ON log4stellar.storage_changes (workspace_id, op_id) WHERE op_id IS NOT NULL;
 
@@ -69,6 +75,9 @@ CREATE TABLE IF NOT EXISTS log4stellar.storage_snapshots (
 
 CREATE INDEX IF NOT EXISTS storage_snapshots_workspace_idx
 	ON log4stellar.storage_snapshots (workspace_id, expires_ms DESC);
+
+CREATE INDEX IF NOT EXISTS storage_snapshots_seq_idx
+	ON log4stellar.storage_snapshots (workspace_id, seq, created_ms DESC);
 
 CREATE TABLE IF NOT EXISTS log4stellar.storage_snapshot_entries (
 	snapshot_id uuid NOT NULL REFERENCES log4stellar.storage_snapshots(id) ON DELETE CASCADE,

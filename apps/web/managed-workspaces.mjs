@@ -61,10 +61,12 @@ async function platformRole(db, actor) {
 
 async function membership(db, userId, tenantId) {
 	const row = await one(db, `
-		SELECT t.id AS "tenantId", t.name, m.role, m.version FROM ${members} m
+		SELECT t.id AS "tenantId", t.name, t.status, m.role, m.version FROM ${members} m
 		JOIN ${tenants} t ON t.id=m.tenant_id WHERE m.user_id=$1 AND m.tenant_id=$2
 	`, [userId, tenantId]);
-	if (!row) {
+	// A suspended tenant is concealed, exactly like a missing one: the tenant is frozen, so
+	// nothing about it — its members, its workspaces, its content — is reachable.
+	if (!row || (row.status !== undefined && row.status !== 'active')) {
 		throw missing();
 	}
 	return row;
@@ -77,6 +79,16 @@ async function tenantWrite(db, actor, tenantId) {
 	if ((await membership(db, actor, tenantId)).role !== 2) {
 		throw denied();
 	}
+}
+
+// Workspace membership management needs the tenant row locked (so a concurrent
+// membership change serialises) and the actor to *be in* the tenant — but it must not
+// require the tenant administrator role. Workspace ownership is the authority here:
+// requiring admin as well deadlocked any workspace whose only owner is an ordinary
+// member, because the owner could not manage it and the administrator could not either.
+async function tenantMemberLock(db, actor, tenantId) {
+	await one(db, `SELECT id FROM ${tenants} WHERE id=$1 FOR UPDATE`, [tenantId]);
+	await membership(db, actor, tenantId);
 }
 
 // Ownership of a workspace is the highest authority *over that workspace*. This
@@ -186,7 +198,7 @@ export async function openManagedWorkspaces(pool, { profiles = {} } = {}) {
 				// The tenant row is still taken first so that a concurrent tenant-membership
 				// change serialises with this one, and so a caller who is not even a tenant
 				// administrator is refused before anything about the workspace is examined.
-				await tenantWrite(db, actor, tenantId);
+				await tenantMemberLock(db, actor, tenantId);
 				if (!await one(db, `SELECT id FROM ${workspaces} WHERE tenant_id=$1 AND id=$2`, [tenantId, workspaceId])) {
 					throw missing();
 				}
@@ -299,9 +311,10 @@ export async function openManagedWorkspaces(pool, { profiles = {} } = {}) {
 			return rows;
 		},
 		async listWorkspaceGrants(actor, tenantId, workspaceId) {
-			if ((await membership(pool, actor, tenantId)).role !== 2) {
-				throw denied();
-			}
+			// Same rule as `setWorkspaceMemberRole`: tenant membership, then workspace
+			// ownership. Requiring tenant-administrator here as well is what made a
+			// non-admin owner lose control of their own workspace's roster.
+			await membership(pool, actor, tenantId);
 			if (!await one(pool, `SELECT 1 FROM ${workspaces} WHERE tenant_id=$1 AND id=$2`, [tenantId, workspaceId])) {
 				throw missing();
 			}
@@ -385,8 +398,28 @@ export async function openManagedWorkspaces(pool, { profiles = {} } = {}) {
 		},
 		async workspacesOf(userId) {
 			const { rows } = await pool.query(`SELECT w.id,w.name,w.tenant_id AS "tenantId",g.role
-				FROM ${grants} g JOIN ${workspaces} w ON w.id=g.workspace_id WHERE g.user_id=$1 ORDER BY w.id`, [userId]);
+				FROM ${grants} g JOIN ${workspaces} w ON w.id=g.workspace_id
+				JOIN ${tenants} t ON t.id=w.tenant_id AND t.status='active'
+				WHERE g.user_id=$1 ORDER BY w.id`, [userId]);
 			return rows;
+		},
+
+		/** Platform-level freeze: hides the tenant everywhere until it is resumed. */
+		async setTenantStatus(actor, tenantId, status) {
+			if (!await platformRole(pool, actor)) {
+				throw denied();
+			}
+			if (status !== 'active' && status !== 'suspended') {
+				throw new WorkspaceError(400, 'InvalidTenantStatus');
+			}
+			return transaction(pool, async db => {
+				const row = await one(db, `UPDATE ${tenants} SET status=$2 WHERE id=$1 RETURNING id,status`, [tenantId, status]);
+				if (!row) {
+					throw missing();
+				}
+				await audit(db, tenantId, actor, 'tenant.status.changed', tenantId, { status });
+				return { tenantId: row.id, status: row.status };
+			});
 		},
 		async resolveRole(userId, workspaceId) {
 			return (await one(pool, `SELECT role FROM ${grants} WHERE user_id=$1 AND workspace_id=$2`, [userId, workspaceId]))?.role;
@@ -401,7 +434,14 @@ export async function openManagedWorkspaces(pool, { profiles = {} } = {}) {
 			});
 		},
 		async readWorkspaceMapping(workspaceId) {
-			return one(pool, `SELECT tenant_id AS "tenantId",'active' AS status FROM ${workspaces} WHERE id=$1`, [workspaceId]);
+			// The tenant's real lifecycle state, not a hard-coded `'active'`: the gateway refuses
+			// any mapping whose `status !== 'active'`, and that branch was unreachable while this
+			// was a literal.
+			return one(pool, `
+				SELECT w.tenant_id AS "tenantId", COALESCE(t.status, 'active') AS status
+				FROM ${workspaces} w LEFT JOIN ${tenants} t ON t.id = w.tenant_id
+				WHERE w.id=$1
+			`, [workspaceId]);
 		},
 	};
 }

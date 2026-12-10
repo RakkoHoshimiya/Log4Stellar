@@ -179,7 +179,10 @@ export function requireCredentialKind(value) {
 	return value;
 }
 
-export const gitRemoteSchemes = Object.freeze(['file', 'https', 'ssh', 'git', 'http']);
+// `git://` is deliberately absent: it is unauthenticated and unencrypted, and the
+// transport allow-list never permits it, so binding one only produced a remote
+// that failed on every fetch.
+export const gitRemoteSchemes = Object.freeze(['file', 'https', 'ssh', 'http']);
 
 function isLoopbackHost(host) {
 	if (!host) {
@@ -187,6 +190,20 @@ function isLoopbackHost(host) {
 	}
 	const bare = host.replace(/^\[|\]$/g, '').toLowerCase();
 	return bare === 'localhost' || bare === '::1' || /^127(?:\.\d{1,3}){3}$/.test(bare);
+}
+
+// Host names that a shell must never see as an option word. `git` resolves an
+// scp-like remote itself, so a host that starts with `-` (or that carries a slash,
+// a quote or an `@`) would be handed to the transport program as a flag.
+const remoteHostPattern = /^[A-Za-z0-9._](?:[A-Za-z0-9._-]*[A-Za-z0-9._])?$/;
+
+function assertRemoteHost(host) {
+	if (typeof host !== 'string' || host.length === 0 || host.length > 253) {
+		throw gitError('InvalidRemote');
+	}
+	if (!remoteHostPattern.test(host)) {
+		throw gitError('InvalidRemote');
+	}
 }
 
 /**
@@ -212,10 +229,19 @@ export function parseGitRemote(url) {
 	if (url.includes('::')) {
 		throw gitError('InvalidRemote');
 	}
+	// A leading `-` would reach `git fetch|ls-remote|push` as an option rather than
+	// as the repository argument (`--upload-pack=…`, `-oProxyCommand=…`), which is
+	// command execution through the argument vector. The argv builders also insert a
+	// `--` separator, but a remote that can never be a positional is refused here.
+	if (url.startsWith('-')) {
+		throw gitError('InvalidRemote');
+	}
 	const scp = /^(?:[^@/]+@)?([^:/]+):(.+)$/.exec(url);
 	const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url);
 	if (!scheme && scp) {
-		// scp-like git@host:path is ssh transport without a scheme.
+		// scp-like git@host:path is ssh transport without a scheme. git treats the
+		// whole `host:path` word as a remote, so the host is what has to be a host.
+		assertRemoteHost(scp[1]);
 		return { kind: 'ssh', url, userinfo: undefined, host: scp[1], path: scp[2] };
 	}
 	if (!scheme) {
@@ -238,6 +264,12 @@ export function parseGitRemote(url) {
 	}
 	if (kind === 'file') {
 		return { kind, url, userinfo: undefined, path: decodeURIComponent(parsed.pathname) };
+	}
+	// The userinfo is stripped below, so the option-injection surface a non-file
+	// remote keeps is its host: a bracketed IPv6 literal or a reg-name only.
+	const bareHost = parsed.hostname.replace(/^\[|\]$/g, '');
+	if (!/^[0-9A-Fa-f:.]+$/.test(bareHost) || !bareHost.includes(':')) {
+		assertRemoteHost(bareHost);
 	}
 	if (kind === 'http' && !isLoopbackHost(parsed.hostname)) {
 		throw gitError('InvalidRemote');

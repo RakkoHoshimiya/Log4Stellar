@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { extname } from 'node:path';
 
 import { WorkspaceError } from './workspace-contract.mjs';
@@ -302,6 +302,10 @@ export const syncRetention = Object.freeze({
 	idempotencyTtlMs: 30 * 24 * 60 * 60 * 1000,
 	maxChangesPerWorkspace: 200000,
 	maxSnapshotEntries: 100000,
+	// How many snapshots one workspace may keep alive at once. Without a cap a read-only
+	// member could ask for a new snapshot on every request and write a fresh copy of the
+	// whole tree each time.
+	maxLiveSnapshots: 4,
 });
 
 const cursorPrefix = 'l4s';
@@ -317,8 +321,13 @@ function fromBase64Url(value) {
 	return Buffer.from(value, 'base64url').toString('utf8');
 }
 
+// Keyed, not a bare digest: a client can read its own cursor, so an unkeyed checksum is
+// recomputable and let a caller mint a cursor naming a snapshot that never existed, which
+// bypassed the six-hour snapshot window that `requireLiveCursor` is supposed to enforce.
+const cursorKey = randomBytes(32);
+
 function tokenChecksum(body) {
-	return createHash('sha256').update(body, 'utf8').digest('hex').slice(0, 16);
+	return createHmac('sha256', cursorKey).update(body, 'utf8').digest('hex').slice(0, 32);
 }
 
 function joinToken(body) {

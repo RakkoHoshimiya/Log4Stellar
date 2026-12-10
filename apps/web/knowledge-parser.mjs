@@ -551,6 +551,9 @@ export function describeTarget(rawTarget, { kind = 'markdown', sourcePath = '/' 
 	if (typeof rawTarget !== 'string') {
 		throw new TypeError('A link target must be a string.');
 	}
+	// Every stored field is clipped to its schema limit here, at the single place a target
+	// is described, so no downstream writer can violate a CHECK constraint.
+	const raw = clip(rawTarget, knowledgeLimits.targetRaw);
 	if (kind === 'wiki') {
 		const bar = rawTarget.indexOf('|');
 		const alias = bar === -1 ? null : rawTarget.slice(bar + 1).trim() || null;
@@ -560,19 +563,19 @@ export function describeTarget(rawTarget, { kind = 'markdown', sourcePath = '/' 
 		if (target === '') {
 			// `[[#heading]]` — a link inside the same document.
 			return {
-				kind, raw: rawTarget, targetPath: normalizeKnowledgePath(sourcePath), targetName: null,
-				anchor, alias, external: false, self: true,
+				kind, raw, targetPath: clip(normalizeKnowledgePath(sourcePath), knowledgeLimits.targetPath), targetName: null,
+				anchor: clip(anchor, knowledgeLimits.anchor), alias: clip(alias, knowledgeLimits.alias), external: false, self: true,
 			};
 		}
 		const decoded = safeDecode(target);
 		const pathLike = decoded.includes('/');
 		return {
 			kind,
-			raw: rawTarget,
-			targetPath: pathLike ? normalizeKnowledgePath(decoded) : null,
-			targetName: pathLike ? fileNameOf(decoded) : decoded,
-			anchor,
-			alias,
+			raw,
+			targetPath: pathLike ? clip(normalizeKnowledgePath(decoded), knowledgeLimits.targetPath) : null,
+			targetName: clip(pathLike ? fileNameOf(decoded) : decoded, knowledgeLimits.targetName),
+			anchor: clip(anchor, knowledgeLimits.anchor),
+			alias: clip(alias, knowledgeLimits.alias),
 			external: false,
 			self: false,
 		};
@@ -580,14 +583,14 @@ export function describeTarget(rawTarget, { kind = 'markdown', sourcePath = '/' 
 	const { path, anchor } = splitAnchor(rawTarget.trim());
 	if (path === '') {
 		return {
-			kind, raw: rawTarget, targetPath: normalizeKnowledgePath(sourcePath), targetName: null,
-			anchor, alias: null, external: false, self: true,
+			kind, raw, targetPath: clip(normalizeKnowledgePath(sourcePath), knowledgeLimits.targetPath), targetName: null,
+			anchor: clip(anchor, knowledgeLimits.anchor), alias: null, external: false, self: true,
 		};
 	}
 	if (isExternalDestination(path)) {
 		return {
-			kind, raw: rawTarget, targetPath: null, targetName: null,
-			anchor, alias: null, external: true, self: false,
+			kind, raw, targetPath: null, targetName: null,
+			anchor: clip(anchor, knowledgeLimits.anchor), alias: null, external: true, self: false,
 		};
 	}
 	const decoded = safeDecode(path);
@@ -596,10 +599,10 @@ export function describeTarget(rawTarget, { kind = 'markdown', sourcePath = '/' 
 		: normalizeKnowledgePath(directoryOf(sourcePath) + '/' + decoded);
 	return {
 		kind,
-		raw: rawTarget,
-		targetPath: absolute,
-		targetName: fileNameOf(absolute),
-		anchor,
+		raw,
+		targetPath: clip(absolute, knowledgeLimits.targetPath),
+		targetName: clip(fileNameOf(absolute), knowledgeLimits.targetName),
+		anchor: clip(anchor, knowledgeLimits.anchor),
 		alias: null,
 		external: false,
 		self: false,
@@ -664,7 +667,33 @@ export function parseKnowledge(markdown, sourcePath = '/') {
 	return { links, tags, frontMatter };
 }
 
-function scanInline(text, onLink, onTag, sourcePath) {
+// Schema limits (knowledge-schema.sql). Values past these are truncated rather than
+// rejected: a PostgreSQL CHECK violation rolled the whole file's index back, which left
+// the note permanently stale and re-parsed on every request that touched the panel.
+const knowledgeLimits = Object.freeze({
+	targetRaw: 2048,
+	targetPath: 1024,
+	targetName: 512,
+	anchor: 1024,
+	alias: 1024,
+	tag: 128,
+	maxNesting: 16,
+});
+
+function clip(value, limit) {
+	if (typeof value !== 'string') return value;
+	return value.length > limit ? value.slice(0, limit) : value;
+}
+
+// `scanInline` recurses into bracketed labels. Without a depth cap a note made of
+// thousands of nested `[` overflows the stack (RangeError: Maximum call stack size
+// exceeded) and copies the tail of the string on every level, which is quadratic.
+function scanInline(text, onLink, onTag, sourcePath, depth = 0) {
+	if (depth > knowledgeLimits.maxNesting) {
+		// Past the cap the label is treated as opaque text: no links, no tags. The point is
+		// to stay linear and bounded, not to parse adversarial nesting correctly.
+		return;
+	}
 	let index = 0;
 	while (index < text.length) {
 		const character = text[index];
@@ -700,7 +729,7 @@ function scanInline(text, onLink, onTag, sourcePath) {
 				if (destination) {
 					scanInline(text.slice(index + 2, closing), () => {}, (offset, tag) => {
 						onTag(index + 2 + offset, tag);
-					}, sourcePath);
+					}, sourcePath, depth + 1);
 					index = destination.end;
 					continue;
 				}
@@ -740,7 +769,7 @@ function scanInline(text, onLink, onTag, sourcePath) {
 				// Reference-style or a plain bracketed text: scan the label for tags, then move on.
 				scanInline(text.slice(index + 1, closing), () => {}, (offset, tag) => {
 					onTag(index + 1 + offset, tag);
-				}, sourcePath);
+				}, sourcePath, depth + 1);
 				index = closing + 1;
 				continue;
 			}
@@ -749,7 +778,7 @@ function scanInline(text, onLink, onTag, sourcePath) {
 			// Tags inside a link label are still body text.
 			scanInline(text.slice(index + 1, closing), () => {}, (offset, tag) => {
 				onTag(index + 1 + offset, tag);
-			}, sourcePath);
+			}, sourcePath, depth + 1);
 			index = destination.end;
 			continue;
 		}
@@ -761,7 +790,7 @@ function scanInline(text, onLink, onTag, sourcePath) {
 				while (end < text.length && tagCharacter.test(text[end])) {
 					end++;
 				}
-				const tag = text.slice(index + 1, end);
+				const tag = clip(text.slice(index + 1, end), knowledgeLimits.tag);
 				if (tag !== '' && !tagAllDigits.test(tag)) {
 					onTag(index, tag);
 					index = end;

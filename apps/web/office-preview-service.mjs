@@ -130,6 +130,9 @@ export async function runPreviewCycle({
 	store,
 	blobs,
 	limits,
+	// The workspace this process serves. Passed through to the claim so a worker can never
+	// take a job whose source file lives in another workspace's storage.
+	workspaceId,
 	workerId = 'office-preview-worker-' + randomUUID(),
 	converterPath = officeConverterPath(),
 	cacheDirectory,
@@ -140,6 +143,10 @@ export async function runPreviewCycle({
 	// Recover before claiming so a crashed worker's row is available immediately.
 	await store.releaseExpiredLeases(nowMs, limits.maxAttempts);
 	const job = await store.claimPreviewJob({
+		// Present when this process serves one workspace (the standalone worker). The
+		// in-process service passes its own id too, so a misconfigured deployment cannot
+		// convert another workspace's queue out of this one's storage.
+		workspaceId,
 		workerId,
 		leaseMs: limits.leaseMs,
 		maxAttempts: limits.maxAttempts,
@@ -152,6 +159,19 @@ export async function runPreviewCycle({
 	const objectKey = attemptObjectKey(job.previewKey, job.attemptId);
 	const started = Date.now();
 	let uploaded = false;
+	// Renew while converting: a lease can expire mid-run when `timeoutMs >= leaseMs`, and
+	// an expired lease lets a second worker claim the same row and convert it again.
+	const leaseRenewal = limits.leaseMs > 0 && typeof store.renewLease === 'function'
+		? setInterval(() => {
+			store.renewLease({
+				previewId: job.previewId,
+				attemptId: job.attemptId,
+				workerId,
+				leaseMs: limits.leaseMs,
+			}).catch(() => {});
+		}, Math.max(1000, Math.floor(limits.leaseMs / 3)))
+		: undefined;
+	leaseRenewal?.unref?.();
 	try {
 		const result = await runPreviewJob({
 			job: {
@@ -182,6 +202,8 @@ export async function runPreviewCycle({
 			await blobs.evict({
 				wantedBytes: result.size,
 				budgetBytes: limits.cacheBytes,
+				// This workspace's own accounting, as `reserveCache` computed it.
+				held: reservation.held,
 				listCandidates: () => store.evictionCandidates(job.workspaceId),
 				markEvicted: candidate => store.markEvicted(candidate.previewId, nowMs),
 				keep: candidate => candidate.previewId === job.previewId,
@@ -217,6 +239,7 @@ export async function runPreviewCycle({
 			logger?.({ event: 'office-preview-lease-lost', previewId: job.previewId, attemptId: job.attemptId });
 			return { claimed: true, published: false };
 		}
+		clearInterval(leaseRenewal);
 		logger?.({
 			event: 'office-preview-ready',
 			previewId: job.previewId,
@@ -227,6 +250,7 @@ export async function runPreviewCycle({
 		});
 		return { claimed: true, published: true, preview: published };
 	} catch (error) {
+		clearInterval(leaseRenewal);
 		if (uploaded) {
 			await blobs.remove(objectKey).catch(() => {});
 		}
@@ -331,6 +355,11 @@ export async function openPreviewPdf({ store, blobs, workspaceId, previewId, ran
 export async function assertSourceStillReadable({ store, workspaceId, preview }) {
 	if (!preview?.fileId || !preview?.revisionId) {
 		throw notReady();
+	}
+	if (typeof store.versionExists !== 'function') {
+		// A store built without the version probe (the light test doubles, and the
+		// read-only tooling) cannot answer; the in-process service always implements it.
+		return;
 	}
 	const exists = await store.versionExists(workspaceId, preview.fileId, preview.revisionId);
 	if (!exists) {

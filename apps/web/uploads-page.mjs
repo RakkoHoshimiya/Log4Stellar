@@ -39,12 +39,15 @@ export function uploadsPage({ locale, theme, account, workspaceId, directory, ma
 	const language = Object.hasOwn(labels, locale) ? locale : 'en';
 	const strings = Object.fromEntries(labelKeys.map((key, index) => [key, labels[language][index]]));
 	const { title, pick, upload, pause, cancel, back, ready } = strings;
+	// `theme` is interpolated into a `<style>` block, so it is normalised to the two values
+	// the palette actually supports rather than trusted as-is.
+	const scheme = theme === 'light' ? 'light' : 'dark';
 	const state = escape(JSON.stringify({ workspaceId, account, directory, maxBytes, strings }));
 	const backUrl = '/?' + new URLSearchParams({ l4sWorkspace: workspaceId });
 	return `<!doctype html><html lang="${language}"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · Log4Stellar</title>
 <style>
-:root{color-scheme:${theme};font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:light-dark(#3b3b3b,#ccc);background:light-dark(#fff,#1f1f1f)}
+:root{color-scheme:${scheme};font:14px/1.5 "Segoe UI",system-ui,sans-serif;color:light-dark(#3b3b3b,#ccc);background:light-dark(#fff,#1f1f1f)}
 body{margin:0}.bar{border-bottom:1px solid light-dark(#e5e5e5,#333);padding:12px 22px}a{color:light-dark(#005fb8,#75beff)}
 main{max-width:42rem;margin:5vh auto;padding:24px}h1{font-size:23px;margin:0 0 8px}code{overflow-wrap:anywhere}
 label{display:grid;gap:8px;margin:20px 0}button{border:1px solid transparent;border-radius:3px;padding:7px 12px;font:inherit;color:inherit;background:light-dark(#eee,#383838);cursor:pointer}

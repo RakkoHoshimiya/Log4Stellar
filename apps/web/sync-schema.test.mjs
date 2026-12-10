@@ -180,7 +180,7 @@ test('every index in sync-schema.sql is probed, including its uniqueness', () =>
 		unique: Boolean(match[1]),
 		columns: match[4].split(',').map(part => part.trim().split(/\s+/)[0]).filter(Boolean),
 	}));
-	assert.equal(indexes.length, 5, 'sync-schema.sql should declare five indexes');
+	assert.equal(indexes.length, 8, 'sync-schema.sql should declare eight indexes');
 
 	for (const index of indexes) {
 		const expected = syncSchemaExpectations.indexes.find(candidate => candidate.name === index.name);
@@ -266,7 +266,7 @@ test('the operators of a half-migration are all covered by the probe', () => {
 		['retained_floor not null', () => syncSchemaExpectations.columns.storage_change_heads.some(c => c.name === 'retained_floor' && c.nullable === false)],
 		['op_id type', () => syncSchemaExpectations.columns.storage_changes.some(c => c.name === 'op_id' && c.type === 'uuid')],
 		['idempotency index', () => syncSchemaExpectations.indexes.some(i => i.name === 'storage_changes_idempotency_idx')],
-		['all five indexes', () => syncSchemaExpectations.indexes.length === 5],
+		['all eight indexes', () => syncSchemaExpectations.indexes.length === 8],
 		['snapshots.entry_count', () => syncSchemaExpectations.columns.storage_snapshots.some(c => c.name === 'entry_count')],
 		['snapshot_entries primary key', () => syncSchemaExpectations.constraints.some(c => c.definition === 'PRIMARY KEY (snapshot_id, path)')],
 		['changes.device_id', () => syncSchemaExpectations.columns.storage_changes.some(c => c.name === 'device_id')],

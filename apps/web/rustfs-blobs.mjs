@@ -1,4 +1,4 @@
-import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
@@ -47,7 +47,13 @@ export async function openRustfsBlobs(settings, workspaceId, spoolDirectory, { t
 	}
 
 	return {
-		async put(source, maxBytes) {
+		/**
+		 * Spools `source` to a private disk file and hashes it. Nothing is uploaded and no
+		 * PostgreSQL connection is involved, so callers can run this outside their
+		 * transaction: the object store write is the slow part and must never happen while
+		 * a workspace row lock or a pooled connection is held.
+		 */
+		async stage(source, maxBytes) {
 			const path = join(spoolDirectory, randomUUID());
 			const hash = createHash('sha256');
 			let size = 0;
@@ -64,28 +70,71 @@ export async function openRustfsBlobs(settings, workspaceId, spoolDirectory, { t
 						callback(null, chunk);
 					},
 				}), createWriteStream(path, { flags: 'wx', mode: 0o600 }));
-				const digest = hash.digest('hex');
-				if (!await checkExisting(digest, size)) {
-					const data = createReadStream(path);
-					try {
-						await client.send(new PutObjectCommand({
-							...object(digest), Body: data, ContentLength: size,
-							ContentType: 'application/octet-stream',
-							ChecksumSHA256: Buffer.from(digest, 'hex').toString('base64'),
-							Metadata: { sha256: digest },
-							IfNoneMatch: '*',
-						}));
-					} catch (error) {
-						if (error.$metadata?.httpStatusCode !== 412 || !await checkExisting(digest, size)) {
-							throw error;
-						}
-					} finally {
-						data.destroy();
-					}
+				return { digest: hash.digest('hex'), size, path };
+			} catch (error) {
+				await rm(path, { force: true }).catch(() => {});
+				throw error;
+			}
+		},
+
+		/**
+		 * Uploads a staged object. Idempotent: a second upload of the same digest is a no-op.
+		 * `created` reports whether this call actually wrote the object, so a caller that
+		 * later fails can compensate without deleting a pre-existing object.
+		 */
+		async upload(staged) {
+			const { digest, size, path } = staged;
+			if (await checkExisting(digest, size)) {
+				return { ...staged, created: false };
+			}
+			const data = createReadStream(path);
+			try {
+				await client.send(new PutObjectCommand({
+					...object(digest), Body: data, ContentLength: size,
+					ContentType: 'application/octet-stream',
+					ChecksumSHA256: Buffer.from(digest, 'hex').toString('base64'),
+					Metadata: { sha256: digest },
+					IfNoneMatch: '*',
+				}));
+			} catch (error) {
+				if (error.$metadata?.httpStatusCode !== 412 || !await checkExisting(digest, size)) {
+					throw error;
 				}
-				return { digest, size };
 			} finally {
-				await rm(path, { force: true });
+				data.destroy();
+			}
+			return { ...staged, created: true };
+		},
+
+		/** Removes one object. Used only to compensate an upload whose transaction failed. */
+		async remove(digest) {
+			try {
+				await client.send(new DeleteObjectCommand(object(digest)));
+			} catch (error) {
+				if (error.$metadata?.httpStatusCode !== 404) {
+					throw error;
+				}
+			}
+		},
+
+		async discard(staged) {
+			if (staged?.path) {
+				await rm(staged.path, { force: true }).catch(() => {});
+			}
+		},
+
+		/**
+		 * Stage + upload + discard in one call. Kept for callers that already run outside a
+		 * transaction (imports, migration); the transactional write paths use the three
+		 * separate steps so the upload happens between their short sections.
+		 */
+		async put(source, maxBytes) {
+			const staged = await this.stage(source, maxBytes);
+			try {
+				await this.upload(staged);
+				return { digest: staged.digest, size: staged.size };
+			} finally {
+				await this.discard(staged);
 			}
 		},
 

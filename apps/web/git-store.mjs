@@ -193,6 +193,21 @@ function createStore(pool, configPath) {
 		 * fetch, so the reference is checked first and reported as `409 CredentialInUse`.
 		 */
 		async deleteCredential(workspaceId, credentialId) {
+			// One statement, so the reference check and the delete cannot interleave with a
+			// concurrent `bindRepository` that is about to point at this credential.
+			const { rowCount } = await pool.query(
+				`DELETE FROM log4stellar.git_credentials c
+				WHERE c.workspace_id = $1 AND c.credential_id = $2
+				AND NOT EXISTS (
+					SELECT 1 FROM log4stellar.git_repositories r
+					WHERE r.workspace_id = c.workspace_id AND r.credential_id = c.credential_id
+				)`,
+				[workspaceId, credentialId],
+			);
+			if (rowCount === 1) {
+				return true;
+			}
+			// Nothing deleted: either the row is gone already, or a binding still names it.
 			const { rows } = await pool.query(
 				'SELECT 1 FROM log4stellar.git_repositories WHERE workspace_id = $1 AND credential_id = $2',
 				[workspaceId, credentialId],
@@ -200,11 +215,7 @@ function createStore(pool, configPath) {
 			if (rows.length > 0) {
 				throw gitError('CredentialInUse');
 			}
-			const { rowCount } = await pool.query(
-				'DELETE FROM log4stellar.git_credentials WHERE workspace_id = $1 AND credential_id = $2',
-				[workspaceId, credentialId],
-			);
-			return rowCount === 1;
+			return false;
 		},
 
 		async listCheckpoints(workspaceId, limit = 100) {

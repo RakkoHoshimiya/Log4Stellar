@@ -52,7 +52,8 @@ test('a cursor is opaque, ASCII and stable for the same input', () => {
 	const first = encodeCursor({ workspaceId, seq: 7 });
 	const second = encodeCursor({ workspaceId, seq: 7 });
 	assert.equal(first, second);
-	assert.match(first, /^l4s\.[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
+	// The checksum is a keyed HMAC over the payload, so only this process can mint one.
+	assert.match(first, /^l4s\.[A-Za-z0-9_-]+\.[0-9a-f]{32}$/);
 	assert.equal(first.includes('log4stellar-main'), false);
 });
 

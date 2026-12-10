@@ -145,6 +145,9 @@ export async function runPreviewWorkerOnce({
 		return await runPreviewWorker({
 			store,
 			blobs,
+			// The worker's own workspace: a standalone worker processes only its own jobs and
+			// the store's claim is restricted to it (see `claimPreviewJob`).
+			workspaceId,
 			openBackend: async () => backend,
 			limits,
 			maxCycles,

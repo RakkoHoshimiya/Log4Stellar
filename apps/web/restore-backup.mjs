@@ -358,7 +358,10 @@ async function runPsql(options, args, env, stdinFile) {
 		containerArgs.push(argument);
 	}
 	await execute('docker', [
-		'run', '--rm', '--interactive', '--network', 'host', '-e', 'PGPASSWORD', image, 'psql', ...containerArgs,
+		'run', '--rm', '--interactive', '--network', 'host', '-e', 'PGPASSWORD',
+		// Same reason as the dump: the container must verify the certificate too.
+		...(env.PGSSLMODE ? ['-e', 'PGSSLMODE'] : []),
+		image, 'psql', ...containerArgs,
 	], env, stdinFile);
 }
 
@@ -436,14 +439,15 @@ export async function restoreBackup(options) {
 	} finally {
 		// The decrypted members live in a temp directory the verifier created; deleting
 		// it here is what keeps a drill from leaving a plaintext copy of the account
-		// database on the host after the report is written.
-		if (verified.plaintext) {
-			const scratch = new Set(verified.plaintext.values());
-			for (const file of scratch) {
-				const directory = path.dirname(file);
-				if (directory.startsWith(tmpdir())) {
-					await rm(directory, { recursive: true, force: true });
-				}
+		// database on the host after the report is written. The verifier now names that
+		// directory, so this does not have to infer it from member paths — the old
+		// `startsWith(tmpdir())` also matched `/tmp-evil`.
+		if (verified.scratchDir) {
+			await rm(verified.scratchDir, { recursive: true, force: true });
+		} else if (verified.plaintext) {
+			for (const directory of new Set([...verified.plaintext.values()].map(file => path.dirname(file)))) {
+				if (path.relative(tmpdir(), directory).startsWith('..')) continue;
+				await rm(directory, { recursive: true, force: true });
 			}
 		}
 	}

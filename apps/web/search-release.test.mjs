@@ -58,11 +58,13 @@ test('the release ships every module reachable from the server entry point', asy
 	const listed = await serverFiles();
 	// serve-demo.mjs is what the deployed server runs; create-account and the two backup
 	// tools are the other commands the release ships and can be invoked directly.
-	for (const entry of ['serve-demo.mjs', 'create-account.mjs', 'import-workspace.mjs', 'backup-data.mjs', 'restore-backup-objects.mjs']) {
+	// `restore-backup-objects.mjs` is deliberately absent: it is the v1 plaintext restore path
+	// and cannot read a current backup, so shipping it only offered a broken second tool.
+	for (const entry of ['serve-demo.mjs', 'create-account.mjs', 'import-workspace.mjs', 'backup-data.mjs', 'restore-backup.mjs']) {
 		assert.ok(listed.has(entry), `${entry} must be in serverFiles`);
 	}
 	const missing = [];
-	for (const entry of ['serve-demo.mjs', 'create-account.mjs', 'import-workspace.mjs', 'backup-data.mjs', 'restore-backup-objects.mjs']) {
+	for (const entry of ['serve-demo.mjs', 'create-account.mjs', 'import-workspace.mjs', 'backup-data.mjs', 'restore-backup.mjs']) {
 		for (const name of await reachable(entry)) {
 			if (!listed.has(name)) {
 				missing.push(name);

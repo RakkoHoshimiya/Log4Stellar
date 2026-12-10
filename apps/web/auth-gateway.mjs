@@ -300,6 +300,9 @@ export function authGateway({ auth, origin, canReadWorkspace, matchesWorkspaceAc
 		ctx.set('Cache-Control', 'private, no-store');
 		ctx.set('X-Content-Type-Options', 'nosniff');
 		ctx.set('Referrer-Policy', 'same-origin');
+		// The whole surface is HTTPS-only and the cookies are `__Secure-`; without this
+		// header the first plaintext request to the host is still available to an attacker.
+		ctx.set('Strict-Transport-Security', 'max-age=31536000');
 		const reading = ctx.method === 'GET' || ctx.method === 'HEAD';
 		if (!reading && ctx.get('Origin') !== origin.origin) {
 			ctx.status = 403;

@@ -582,6 +582,10 @@ export async function verifyBackupManifest(backupDir, options = {}) {
 		scope: manifest.scope,
 		sealer,
 		plaintext: decrypted,
+		// The directory the plaintext was staged in. Returned explicitly so the caller can
+		// remove exactly that directory, rather than guessing it from the first member's
+		// pathname and comparing prefixes.
+		scratchDir: options.keepPlaintext ? scratchDir : null,
 	};
 }
 
@@ -818,6 +822,11 @@ export async function recordBackupOutcome(stateDirectory, outcome) {
 	await writeJsonAtomic(join(stateDirectory, stateFileName), state);
 
 	let alert = null;
+	if (outcome.status === 'success') {
+		// A later success clears the alert. Leaving it behind meant the external hook kept
+		// reporting a failure that had already been fixed, on every poll until the next one.
+		await rm(join(stateDirectory, alertFileName), { force: true }).catch(() => {});
+	}
 	if (outcome.status === 'failure') {
 		alert = {
 			raisedAt: new Date(finishedAt).toISOString(),

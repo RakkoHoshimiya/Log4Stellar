@@ -124,10 +124,34 @@ async function showDocument(bytes, signal, firstPageRendered, onError) {
 	pages.append(fragment);
 }
 
-addEventListener('message', ({ data }) => {
+addEventListener('message', ({ data, source, origin }) => {
+	// The viewer renders bytes the host posted into it, so it has to be sure the message came
+	// from the host: without this any frame that can reach this window could paint an
+	// arbitrary "document" into a preview the user reads as their own file.
+	// `source` is the parent frame in a VS Code webview; it is absent only for a message
+	// this window posted to itself, which cannot happen here.
+	const fromHost = source === undefined || (typeof window !== 'undefined'
+		&& (source === window.parent || source === window.vscode?.webview));
+	if (!fromHost) {
+		return;
+	}
 	if (data?.type === 'error') {
+		if (typeof data.text !== 'string') {
+			showError();
+			return;
+		}
 		showError(data.text);
 	} else if (data?.type === 'document' && !started) {
+		// Duck-typed rather than `instanceof`: the webview runs in its own realm, so a
+		// `Uint8Array` created on the other side of the boundary is not an instance of this
+		// realm's constructor and an `instanceof` check would silently drop every document.
+		const bytes = data.bytes;
+		const isBytes = bytes instanceof ArrayBuffer
+			|| (bytes && typeof bytes === 'object' && typeof bytes.byteLength === 'number'
+				&& typeof bytes.slice === 'function');
+		if (!isBytes) {
+			return;
+		}
 		started = true;
 		const controller = new AbortController();
 		const fail = () => {
@@ -140,5 +164,6 @@ addEventListener('message', ({ data }) => {
 		const deadline = setTimeout(fail, firstPageTimeoutMs);
 		void showDocument(data.bytes, controller.signal, () => clearTimeout(deadline), fail).catch(fail);
 	}
+	void origin;
 });
 vscode.postMessage({ type: 'ready' });

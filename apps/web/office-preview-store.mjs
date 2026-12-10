@@ -352,6 +352,11 @@ export function createOfficePreviewStore(pool, configPath) {
 			return describe(rows[0]);
 		},
 
+		/** Records a read of the cached bytes so the LRU does not evict a hot preview. */
+		async touchPreview(previewId, nowMs = Date.now()) {
+			await pool.query(`UPDATE ${previews} SET last_access_ms = $2 WHERE preview_id = $1`, [previewId, nowMs]);
+		},
+
 		async getPreviewByObject(workspaceId, previewId) {
 			const { rows } = await pool.query(
 				`SELECT * FROM ${previews} WHERE preview_id = $1 AND workspace_id = $2`, [previewId, workspaceId]);
@@ -374,7 +379,7 @@ export function createOfficePreviewStore(pool, configPath) {
 		 * `undefined` when there is nothing to do *or* when another worker holds the
 		 * slot — both cases mean "do not start a process".
 		 */
-		async claimPreviewJob({ workerId, leaseMs, maxAttempts = 3, nowMs = Date.now() }) {
+		async claimPreviewJob({ workerId, workspaceId, leaseMs, maxAttempts = 3, nowMs = Date.now() }) {
 			await releaseExpiredLeases(nowMs, maxAttempts);
 			return transaction(async connection => {
 				const slot = await connection.query(`
@@ -394,10 +399,13 @@ export function createOfficePreviewStore(pool, configPath) {
 					LEFT JOIN ${entries} e
 						ON e.workspace_id = p.workspace_id AND e.file_id = p.file_id
 					WHERE p.state = $1
+						-- A worker that serves one workspace must not take another one's job:
+						-- it would read the source file out of the wrong storage namespace.
+						AND ($2::text IS NULL OR p.workspace_id = $2)
 					ORDER BY p.created_ms, p.preview_id
 					LIMIT 1
 					FOR UPDATE OF p SKIP LOCKED
-				`, [states.queued]);
+				`, [states.queued, workspaceId ?? null]);
 				const row = rows[0];
 				if (!row) {
 					await connection.query(`DELETE FROM ${slots} WHERE slot = 'conversion' AND owner_id = $1`, [workerId]);

@@ -46,7 +46,10 @@ CREATE TABLE IF NOT EXISTS log4stellar.search_jobs (
 	updated_ms bigint NOT NULL,
 	PRIMARY KEY (workspace_id, file_id),
 	CONSTRAINT search_jobs_operation_check CHECK (operation IN ('upsert', 'delete')),
-	CONSTRAINT search_jobs_status_check CHECK (status IN ('pending', 'running', 'done')),
+	-- 'failed' is the dead-letter state: a job that exhausted its attempts. Without it a
+	-- poison document was requeued forever and re-claimed at the head of the queue on
+	-- every drain, so one broken file could starve the whole index.
+	CONSTRAINT search_jobs_status_check CHECK (status IN ('pending', 'running', 'done', 'failed')),
 	CONSTRAINT search_jobs_attempts_check CHECK (attempts >= 0),
 	CONSTRAINT search_jobs_revision_check CHECK (
 		(operation = 'upsert' AND desired_revision_id IS NOT NULL)

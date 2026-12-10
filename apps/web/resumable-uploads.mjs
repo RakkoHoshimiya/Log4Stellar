@@ -18,6 +18,16 @@ const lockClass = 0x4c345550;
 const diskReserve = 256 * 1024 * 1024;
 const fail = (status, code) => { throw new WorkspaceError(status, code); };
 
+/**
+ * True when a commit failure may have written a version anyway (or is unknown), so the
+ * upload must stay `committing` and be retried with the same idempotency key. A 4xx
+ * from request validation happened before any write, so it releases the lock.
+ */
+function isRetryableCommitFailure(error) {
+	const status = Number(error?.status);
+	return !Number.isInteger(status) || status >= 500;
+}
+
 async function readJsonBody(ctx) {
 	if (!ctx.is('application/json')) fail(415, 'InvalidUpload');
 	const chunks = [];
@@ -83,7 +93,12 @@ async function* partContents(directory, state) {
 	}
 }
 
-async function acceptChunk(ctx, directory, state) {
+/**
+ * Streams one chunk to a private temp file and returns what it received. It does
+ * not touch `upload.json`: the caller commits the part in a short section, so the
+ * request body is never received while a database connection is held.
+ */
+async function receiveChunk(ctx, directory, state) {
 	const offset = ctx.query.offset;
 	if (typeof offset !== 'string' || !/^\d+$/.test(offset) || Number(offset) !== state.offset) {
 		fail(409, 'UploadOffsetMismatch');
@@ -92,9 +107,12 @@ async function acceptChunk(ctx, directory, state) {
 	if (state.result || expected <= 0) fail(409, 'UploadAlreadyReceived');
 	if (!ctx.is('application/octet-stream')) fail(415, 'InvalidUpload');
 	await assureSpace(directory, expected);
-	const pending = join(directory, 'part.tmp');
+	// A per-request temp name: two concurrent PATCHes for one upload must not share a
+	// staging file, otherwise the loser truncates the winner's bytes.
+	const pending = join(directory, 'part-' + randomUUID() + '.tmp');
 	const hash = createHash('sha256');
 	let size = 0;
+	let written = false;
 	try {
 		await pipeline(Readable.from(ctx.req.iterator({ destroyOnReturn: false })), new Transform({
 			transform(chunk, _, done) {
@@ -103,21 +121,21 @@ async function acceptChunk(ctx, directory, state) {
 				hash.update(chunk);
 				done(null, chunk);
 			},
-		}), createWriteStream(pending, { flags: 'w', mode: 0o600 }));
+		}), createWriteStream(pending, { flags: 'wx', mode: 0o600 }));
 		if (size !== expected) fail(400, 'InvalidUploadChunk');
-		await rename(pending, partPath(directory, state.digests.length));
-		state.offset += size;
-		state.digests.push(hash.digest('hex'));
-		state.updatedAt = Date.now();
-		await saveState(directory, state);
+		written = true;
+		return { pending, size, digest: hash.digest('hex') };
 	} finally {
-		await rm(pending, { force: true });
+		// Only the success path renames it away; a failure leaves nothing behind.
+		if (!written) await rm(pending, { force: true }).catch(() => {});
 	}
 }
 
 export function openResumableUploads({ configPath, postgres, maxUploadBytes }) {
 	const root = join(dirname(configPath), 'resumable-uploads');
-	const pool = new Pool({ ...postgres, max: 2, connectionTimeoutMillis: 5000 });
+	// `max: 2` was the whole reason two slow requests could stall every upload; the
+	// sections above no longer hold a connection during I/O, and the pool reflects it.
+	const pool = new Pool({ ...postgres, max: 8, connectionTimeoutMillis: 5000 });
 	let sweep;
 
 	async function withOwner(owner, action) {
@@ -174,76 +192,160 @@ export function openResumableUploads({ configPath, postgres, maxUploadBytes }) {
 		if (!route || !uploadIdPattern.test(route[1])) fail(404, 'UploadNotFound');
 		const [, id, complete] = route;
 		const owner = createHash('sha256').update(workspaceId + '\0' + accountId).digest('hex');
-		await withOwner(owner, async ownerDirectory => {
-			const directory = join(ownerDirectory, id);
-			let state = await readState(directory);
-			if (state && state.updatedAt + expiresMs <= Date.now()) fail(410, 'UploadExpired');
-			if (!complete && ctx.method === 'PUT') {
-				const input = await readJsonBody(ctx);
-				if (typeof input?.path !== 'string') fail(400, 'InvalidUpload');
-				const path = normalizeWorkspacePath(input.path);
-				const size = input?.size;
-				if (path === '/' || !Number.isSafeInteger(size) || size < 0) fail(400, 'InvalidUpload');
-				if (size > maxUploadBytes) fail(413, 'FileTooLarge');
+
+		// Sectioning. The request body can be up to `chunkSize` and the completed upload up
+		// to `maxUploadBytes`, so neither is ever read while a pooled connection (and its
+		// transaction, and the per-owner advisory lock) is held. Two slow uploads used to be
+		// enough to take the whole endpoint down for everybody, because the pool was two
+		// connections wide. Instead: a short section decides what may happen, the network
+		// I/O runs outside, and a second short section commits or rolls back.
+		if (!complete && ctx.method === 'PUT') {
+			const input = await readJsonBody(ctx);
+			if (typeof input?.path !== 'string') fail(400, 'InvalidUpload');
+			const path = normalizeWorkspacePath(input.path);
+			const size = input?.size;
+			if (path === '/' || !Number.isSafeInteger(size) || size < 0) fail(400, 'InvalidUpload');
+			if (size > maxUploadBytes) fail(413, 'FileTooLarge');
+			ctx.body = await withOwner(owner, async ownerDirectory => {
+				let state = await readState(join(ownerDirectory, id));
+				if (state && state.updatedAt + expiresMs <= Date.now()) fail(410, 'UploadExpired');
 				if (state && (state.path !== path || state.size !== size)) fail(409, 'UploadMismatch');
 				if (!state) {
 					await mkdir(ownerDirectory, { recursive: true, mode: 0o700 });
 					if (await prune(ownerDirectory) >= maxPending) fail(429, 'TooManyUploads');
 					await assureSpace(ownerDirectory, Math.min(size, chunkSize));
+					const directory = join(ownerDirectory, id);
 					await mkdir(directory, { recursive: true, mode: 0o700 });
 					state = { path, size, offset: 0, digests: [], result: null, updatedAt: Date.now() };
 					await saveState(directory, state);
 				}
-			} else {
-				if (!state) fail(404, 'UploadNotFound');
-				if (!complete && ctx.method === 'DELETE') {
-					if (state.result) fail(409, 'UploadAlreadyCompleted');
-					if (state.committing) fail(409, 'UploadFinalizing');
-					await rm(directory, { recursive: true, force: true });
-					ctx.status = 204;
-					return;
-				}
-				if (!complete && ctx.method === 'PATCH') {
-					await acceptChunk(ctx, directory, state);
-				} else if (complete && ctx.method === 'POST') {
-					if (state.offset !== state.size) fail(409, 'UploadIncomplete');
-					if (!state.result) {
-						await assureSpace(directory, state.size);
-						state.committing = true;
-						await saveState(directory, state);
-						// syncPutFile durably replays an identical commit after a crash between
-						// PostgreSQL commit and updating upload.json. Scope the key by account as well.
-						let reply;
-						try {
-							reply = await backend.syncPutFile({
-								path: state.path, mode: 'create', baseRevision: null,
-								idempotencyKey: 'upload-' + createHash('sha256').update(owner + id).digest('hex'),
-								device: 'web-upload', maxBytes: state.size,
-								source: Readable.from(partContents(directory, state)),
-							});
-						} catch (error) {
-							if (error.code === 'UploadPartCorrupt') {
-								state.committing = false;
-								await saveState(directory, state);
-							}
-							throw error;
-						}
-						state.result = {
-							path: reply.body.conflictPath ?? reply.body.path,
-							revisionId: reply.body.revisionId,
-							renamed: Boolean(reply.body.conflictPath),
-						};
-						state.updatedAt = Date.now();
-						await saveState(directory, state);
-					}
-					await Promise.all(state.digests.map((_, n) => rm(partPath(directory, n), { force: true })));
-				} else if (complete || ctx.method !== 'GET') {
-					fail(405, 'UploadMethodNotAllowed');
-				}
-			}
-			ctx.body = payload(id, state);
+				return payload(id, state);
+			});
 			ctx.status = 200;
-		});
+			return;
+		}
+
+		if (!complete && ctx.method === 'DELETE') {
+			ctx.body = await withOwner(owner, async ownerDirectory => {
+				const directory = join(ownerDirectory, id);
+				const state = await readState(directory);
+				if (!state) fail(404, 'UploadNotFound');
+				if (state.updatedAt + expiresMs <= Date.now()) fail(410, 'UploadExpired');
+				if (state.result) fail(409, 'UploadAlreadyCompleted');
+				if (state.committing) fail(409, 'UploadFinalizing');
+				await rm(directory, { recursive: true, force: true });
+				return { deleted: true };
+			});
+			ctx.status = 204;
+			return;
+		}
+
+		if (!complete && ctx.method === 'PATCH') {
+			const ownerDirectory = join(root, owner);
+			const snapshot = await withOwner(owner, async directory => {
+				const state = await readState(join(directory, id));
+				if (!state) fail(404, 'UploadNotFound');
+				if (state.updatedAt + expiresMs <= Date.now()) fail(410, 'UploadExpired');
+				return state;
+			});
+			const chunk = await receiveChunk(ctx, join(ownerDirectory, id), snapshot);
+			ctx.body = await withOwner(owner, async directory => {
+				const uploadDirectory = join(directory, id);
+				const state = await readState(uploadDirectory);
+				if (!state) {
+					await rm(chunk.pending, { force: true });
+					fail(404, 'UploadNotFound');
+				}
+				// Re-validate inside the commit section: another PATCH may have landed while
+				// this body was streaming, and only one of them may take this offset.
+				if (state.offset !== snapshot.offset) {
+					await rm(chunk.pending, { force: true });
+					fail(409, 'UploadOffsetMismatch');
+				}
+				await rename(chunk.pending, partPath(uploadDirectory, state.digests.length));
+				state.offset += chunk.size;
+				state.digests.push(chunk.digest);
+				state.updatedAt = Date.now();
+				await saveState(uploadDirectory, state);
+				return payload(id, state);
+			});
+			ctx.status = 200;
+			return;
+		}
+
+		if (complete && ctx.method === 'POST') {
+			const directory = join(root, owner, id);
+			const prepared = await withOwner(owner, async ownerDirectory => {
+				const uploadDirectory = join(ownerDirectory, id);
+				const state = await readState(uploadDirectory);
+				if (!state) fail(404, 'UploadNotFound');
+				if (state.updatedAt + expiresMs <= Date.now()) fail(410, 'UploadExpired');
+				if (state.result) return { state, replay: true };
+				if (state.offset !== state.size) fail(409, 'UploadIncomplete');
+				await assureSpace(uploadDirectory, state.size);
+				state.committing = true;
+				await saveState(uploadDirectory, state);
+				return { state, replay: false };
+			});
+			if (!prepared.replay) {
+				// The upload itself runs with no connection held. If it fails for a reason that
+				// proves nothing was committed, `committing` is cleared so the owner can cancel
+				// instead of being locked out of their quota for the next 24 hours.
+				let reply;
+				try {
+					reply = await backend.syncPutFile({
+						path: prepared.state.path, mode: 'create', baseRevision: null,
+						idempotencyKey: 'upload-' + createHash('sha256').update(owner + id).digest('hex'),
+						device: 'web-upload', maxBytes: prepared.state.size,
+						source: Readable.from(partContents(directory, prepared.state)),
+					});
+				} catch (error) {
+					await withOwner(owner, async ownerDirectory => {
+						const uploadDirectory = join(ownerDirectory, id);
+						const state = await readState(uploadDirectory);
+						if (!state || state.result) return;
+						// Anything the commit path could have accepted must stay retryable; a 4xx
+						// from validation means no version was written, so the lock can go.
+						if (isRetryableCommitFailure(error)) return;
+						state.committing = false;
+						state.lastError = typeof error?.code === 'string' ? error.code : 'UploadCommitFailed';
+						state.updatedAt = Date.now();
+						await saveState(uploadDirectory, state);
+					});
+					throw error;
+				}
+				await withOwner(owner, async ownerDirectory => {
+					const uploadDirectory = join(ownerDirectory, id);
+					const state = await readState(uploadDirectory);
+					if (!state) return;
+					state.result = {
+						path: reply.body.conflictPath ?? reply.body.path,
+						revisionId: reply.body.revisionId,
+						renamed: Boolean(reply.body.conflictPath),
+					};
+					state.committing = false;
+					state.updatedAt = Date.now();
+					await saveState(uploadDirectory, state);
+					await Promise.all(state.digests.map((_, n) => rm(partPath(uploadDirectory, n), { force: true })));
+				});
+			}
+			ctx.body = payload(id, prepared.state.result ? prepared.state : (await readState(directory)));
+			ctx.status = 200;
+			return;
+		}
+
+		if (ctx.method === 'GET') {
+			ctx.body = await withOwner(owner, async ownerDirectory => {
+				const state = await readState(join(ownerDirectory, id));
+				if (!state) fail(404, 'UploadNotFound');
+				if (state.updatedAt + expiresMs <= Date.now()) fail(410, 'UploadExpired');
+				return payload(id, state);
+			});
+			ctx.status = 200;
+			return;
+		}
+
+		fail(405, 'UploadMethodNotAllowed');
 	}
 
 	return {

@@ -42,6 +42,7 @@ function recordingBackend(overrides = {}) {
 		gitBranches: async () => ({ branches: [] }),
 		gitCommit: async () => ({ files: [] }),
 		gitCheckpoints: async () => ({ checkpoints: [] }),
+		gitCheckpoint: async ({ checkpointId } = {}) => ({ checkpointId }),
 		gitCredentials: async () => ({ credentials: [] }),
 		gitFetch: async () => ({ fetched: true }),
 		gitPush: async () => ({ pushed: true }),
@@ -264,8 +265,16 @@ test('a checkpoint create requires a name and returns 201', async () => {
 });
 
 test('a checkpoint id that is not one of ours is a 404, never an opaque failure', async () => {
-	const backend = recordingBackend({ gitCheckpoints: async () => ({ checkpoints: [{ checkpointId: 'a'.repeat(32) }] }) });
-	const found = await serve({ role: 'viewer', method: 'GET', path: '/checkpoints/' + 'a'.repeat(32), backend });
+	// The route reads one checkpoint by primary key instead of listing the newest 200 and
+	// filtering in memory, so the double only has to answer for the id it knows.
+	const known = 'a'.repeat(32);
+	const backend = recordingBackend({
+		gitCheckpoint: async ({ checkpointId } = {}) => {
+			if (checkpointId !== known) throw gitError('CheckpointNotFound');
+			return { checkpointId };
+		},
+	});
+	const found = await serve({ role: 'viewer', method: 'GET', path: '/checkpoints/' + known, backend });
 	assert.equal(found.status, 200);
 
 	const other = await serve({ role: 'viewer', method: 'GET', path: '/checkpoints/' + 'e'.repeat(32), backend });

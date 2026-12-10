@@ -27,9 +27,18 @@ server {
     ssl_certificate /etc/log4stellar/tls/public.crt;
     ssl_certificate_key /etc/log4stellar/tls/public.key;
     access_log off;
+    # HSTS: the whole surface is HTTPS-only and the cookies are `__Secure-`. Without this
+    # header the first plaintext request to the host is still available to an attacker.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
 
     if ($log4stellar_host_allowed = 0) { return 421; }
     client_max_body_size 512m;
+    # The upload endpoints stream up to 512m with buffering off; the default 60s send and
+    # body timeouts cut off a slow large upload halfway through.
+    proxy_send_timeout 180s;
+    client_body_timeout 180s;
+    proxy_connect_timeout 10s;
     gzip_min_length 1024;
     gzip_comp_level 4;
     gzip_vary on;
@@ -44,6 +53,10 @@ server {
     proxy_set_header Connection $log4stellar_connection;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header X-Forwarded-Proto https;
+    # Without these the backend sees every client as 127.0.0.1: per-client rate limiting,
+    # the `/metrics` allowlist and the session audit trail all lose the real address.
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_request_buffering off;
     proxy_buffering off;
     proxy_read_timeout 180s;

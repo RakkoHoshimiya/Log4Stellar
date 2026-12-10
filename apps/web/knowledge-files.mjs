@@ -124,11 +124,30 @@ function requireStore(store, method) {
 	}
 }
 
+/**
+ * Strict cursor validation shared by every paged knowledge route. `tagCursor` already did
+ * this; `backlinks`, `sourceLinks` and `broken` decoded the cursor and handed it straight to
+ * SQL, so a forged `order` reached PostgreSQL as `22P02` / `22003` and answered 500.
+ */
+function requireCursorOrder(after, length) {
+	if (!after) return after;
+	if (!after.path
+		|| after.order.length !== length
+		|| after.order.some(value => !Number.isInteger(value) || value < 1 || value > 2_147_483_647)) {
+		throw new WorkspaceError(400, 'InvalidCursor');
+	}
+	return after;
+}
+
+/**
+ * The page cursor for one link page. `rows` must hold `limit + 1` rows when more remain,
+ * so an exact multiple of the page size does not produce a cursor pointing at an empty page.
+ */
 function pageFrom(rows, workspaceId, kind, limit) {
-	if (rows.length < limit) {
+	if (rows.length <= limit) {
 		return { nextCursor: null };
 	}
-	const last = rows[rows.length - 1];
+	const last = rows[limit - 1];
 	return {
 		nextCursor: encodeKnowledgeCursor({
 			workspaceId,
@@ -159,9 +178,10 @@ async function backlinks(ctx, store, workspaceId) {
 	const rawCursor = queryString(ctx, 'cursor');
 	const cursor = rawCursor === undefined
 		? undefined
-		: decodeKnowledgeCursor(rawCursor, { workspaceId, kind: 'backlinks' });
-	const links = await store.listBacklinks(workspaceId, fileId, { cursor, limit });
-	const { nextCursor } = pageFrom(links, workspaceId, 'backlinks', limit);
+		: requireCursorOrder(decodeKnowledgeCursor(rawCursor, { workspaceId, kind: 'backlinks' }), 2);
+	const rows = await store.listBacklinks(workspaceId, fileId, { cursor, limit: limit + 1 });
+	const links = rows.slice(0, limit);
+	const { nextCursor } = pageFrom(rows, workspaceId, 'backlinks', limit);
 	ctx.body = { fileId, links, nextCursor };
 }
 
@@ -172,9 +192,10 @@ async function sourceLinks(ctx, store, workspaceId) {
 	const rawCursor = queryString(ctx, 'cursor');
 	const cursor = rawCursor === undefined
 		? undefined
-		: decodeKnowledgeCursor(rawCursor, { workspaceId, kind: 'links' });
-	const links = await store.listSourceLinks(workspaceId, fileId, { cursor, limit });
-	const { nextCursor } = pageFrom(links, workspaceId, 'links', limit);
+		: requireCursorOrder(decodeKnowledgeCursor(rawCursor, { workspaceId, kind: 'links' }), 2);
+	const rows = await store.listSourceLinks(workspaceId, fileId, { cursor, limit: limit + 1 });
+	const links = rows.slice(0, limit);
+	const { nextCursor } = pageFrom(rows, workspaceId, 'links', limit);
 	ctx.body = { fileId, links, nextCursor };
 }
 
@@ -228,12 +249,18 @@ async function broken(ctx, store, workspaceId) {
 		throw new WorkspaceError(400, 'InvalidRequest');
 	}
 	const limit = knowledgePageSize(queryString(ctx, 'limit'));
+	const excludeExternal = queryString(ctx, 'excludeExternal') === '1';
+	// The cursor is bound to the filters it was minted under: a page token from the
+	// unfiltered list would otherwise be accepted for a filtered one and skip rows.
+	const kind = 'broken:' + createHash('sha256')
+		.update(JSON.stringify([status ?? null, excludeExternal])).digest('base64url').slice(0, 22);
 	const rawCursor = queryString(ctx, 'cursor');
 	const cursor = rawCursor === undefined
 		? undefined
-		: decodeKnowledgeCursor(rawCursor, { workspaceId, kind: 'broken' });
-	const links = await store.listUnresolvedLinks(workspaceId, { cursor, limit, status, excludeExternal: queryString(ctx, 'excludeExternal') === '1' });
-	const { nextCursor } = pageFrom(links, workspaceId, 'broken', limit);
+		: requireCursorOrder(decodeKnowledgeCursor(rawCursor, { workspaceId, kind }), 2);
+	const rows = await store.listUnresolvedLinks(workspaceId, { cursor, limit: limit + 1, status, excludeExternal });
+	const links = rows.slice(0, limit);
+	const { nextCursor } = pageFrom(rows, workspaceId, kind, limit);
 	ctx.body = { links, nextCursor };
 }
 

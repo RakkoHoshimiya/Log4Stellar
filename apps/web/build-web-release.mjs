@@ -39,7 +39,10 @@ const serverFiles = [
 	'office-preview-migrate.mjs', 'office-preview-runner.mjs', 'office-preview-runtime.mjs',
 	'office-preview-schema.sql', 'office-preview-service.mjs', 'office-preview-store.mjs',
 	'office-preview-worker.mjs',
-	'package.json', 'pnpm-lock.yaml', 'resumable-uploads.mjs', 'uploads-page.mjs', 'uploads-client.js', 'restore-backup.mjs', 'restore-backup-objects.mjs',
+	'package.json', 'pnpm-lock.yaml', 'resumable-uploads.mjs', 'uploads-page.mjs', 'uploads-client.js', 'restore-backup.mjs',
+	// `restore-backup-objects.mjs` reads the v1 plaintext manifest format (objectExport,
+	// objects.json, unencrypted member files). It cannot restore a current backup and still
+	// shipped in every release as a second, obsolete entry point for the same job.
 	'rustfs-blobs.mjs', 'rustfs-workspace.mjs', 'search-contract.mjs', 'search-files.mjs',
 	'extended-search.mjs', 'extended-search-page.mjs', 'extended-search-client.js',
 	'extract-office-text.py', 'search-format-sandbox.sh', 'extract-pdf-text.mjs', 'search-indexer.mjs', 'search-schema.sql', 'search-store.mjs', 'serve-demo.mjs', 'session-client.js',

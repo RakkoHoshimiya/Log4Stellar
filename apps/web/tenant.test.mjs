@@ -286,9 +286,23 @@ test('a retried create with the same idempotency key returns the first tenant', 
 	// end up with two tenants.
 	const first = store.createTenant({ tenantId: tenantIdOf('gamma'), name: 'Gamma', ownerId: 'user-a', idempotencyKey: 'key-1' });
 	assert.equal(first.created, true);
-	const retry = store.createTenant({ tenantId: tenantIdOf('gamma-other'), name: 'Gamma', ownerId: 'user-a', idempotencyKey: 'key-1' });
+	// A genuine retry sends the same request, and replays the first answer.
+	const retry = store.createTenant({ tenantId: tenantIdOf('gamma'), name: 'Gamma', ownerId: 'user-a', idempotencyKey: 'key-1' });
 	assert.equal(retry.created, false);
 	assert.equal(retry.tenantId, tenantIdOf('gamma'));
+	assert.equal(db.prepare('SELECT COUNT(*) AS total FROM tenant').get().total, 3);
+
+	// The same key for a *different* request is a conflict, not that administrator's tenant.
+	// A key that is only a global string let actor B replay actor A's key and receive A's
+	// tenant; the fingerprint is what distinguishes the two cases.
+	assert.throws(
+		() => store.createTenant({ tenantId: tenantIdOf('gamma-other'), name: 'Gamma', ownerId: 'user-a', idempotencyKey: 'key-1' }),
+		error => error.code === 'VersionConflict',
+	);
+	assert.throws(
+		() => store.createTenant({ tenantId: tenantIdOf('gamma'), name: 'Gamma', ownerId: 'user-a', idempotencyKey: 'key-1', actorId: 'user-b' }),
+		error => error.code === 'VersionConflict',
+	);
 	assert.equal(db.prepare('SELECT COUNT(*) AS total FROM tenant').get().total, 3);
 });
 

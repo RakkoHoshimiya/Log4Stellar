@@ -102,8 +102,15 @@ function requireVersion(value) {
 // caller decides whether a shape is a 404 (unknown route) or a 400 (known route, bad id).
 function segmentsOf(path) {
 	const rest = path.slice(tenantPath.length);
-	const parts = rest.split('/').filter(part => part.length > 0).map(part => decodeURIComponent(part));
-	return parts;
+	// A malformed percent escape (`/tenants/%E0%A4%A/members`) makes `decodeURIComponent`
+	// throw a bare `URIError`, which the gateway reported as a 500. Bad input is a 400.
+	return rest.split('/').filter(part => part.length > 0).map(part => {
+		try {
+			return decodeURIComponent(part);
+		} catch {
+			throw new WorkspaceError(400, 'InvalidRequest');
+		}
+	});
 }
 
 function limitOf(query, fallback, maximum) {
@@ -360,13 +367,13 @@ function tenantWorkspaceCapability(query) {
  */
 async function createTenantWithMapping({ store, createTenantRecord, tenantId, name, ownerId, idempotencyKey }) {
 	const created = store.createTenant({ tenantId, name, ownerId, idempotencyKey });
-	if (!created.created) {
-		// A replay of a request that already succeeded. Nothing is written a second time.
-		return created;
-	}
+	// The cross-database row is written on a replay too, not only on the first attempt. The
+	// SQLite row commits before PostgreSQL, so an outage between the two used to leave the
+	// mapping missing forever: the retry replayed "already created" and returned 200 while
+	// the tenant had no PostgreSQL record. `createTenantRecord` is idempotent by key.
 	if (typeof createTenantRecord === 'function') {
 		try {
-			await createTenantRecord({ tenantId, idempotencyKey });
+			await createTenantRecord({ tenantId: created.tenantId, idempotencyKey });
 		} catch {
 			// The tenant row exists and is usable; only the cross-database bookkeeping failed.
 			// Throwing here would leave the caller believing nothing was created, so the

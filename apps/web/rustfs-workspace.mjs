@@ -6,7 +6,7 @@ import { basename, dirname as parentPath } from 'node:path/posix';
 import { Pool } from 'pg';
 import { openRustfsBlobs } from './rustfs-blobs.mjs';
 import { ensureStorageSchema } from './sync-migrate.mjs';
-import { lockBlobGcWorkspaceForWrite } from './blob-gc-store.mjs';
+import { blobGcTables, lockBlobGcWorkspaceForWrite, referenceSql } from './blob-gc-store.mjs';
 import { WorkspaceError, ifMatchHolds, normalizeWorkspacePath } from './workspace-contract.mjs';
 import {
 	conflictPath,
@@ -28,6 +28,7 @@ import {
 	readHead,
 	readSnapshotPage,
 	readTreeForSnapshot,
+	reusableSnapshot,
 	replayChanges,
 	syncTables,
 	trimChanges,
@@ -181,6 +182,63 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 		}
 	}
 
+	// Marker used by {@link commitStagedBlob} while an upload is in flight. A live intent
+	// makes `referenceSql` report the digest as referenced, so the collector cannot delete
+	// the object between the S3 `PutObject` and the transaction that writes its references.
+	const intentExpiryMs = 15 * 60 * 1000;
+
+	async function registerBlobIntent(connection, digest, writerId = randomUUID()) {
+		await connection.query(
+			`INSERT INTO ${blobGcTables.intents} (workspace_id, digest, writer_id, created_ms, expires_ms)
+			 VALUES ($1,$2,$3,$4,$5)
+			 ON CONFLICT (workspace_id, digest, writer_id)
+			 DO UPDATE SET created_ms = EXCLUDED.created_ms, expires_ms = EXCLUDED.expires_ms`,
+			[workspaceId, digest, writerId, Date.now(), Date.now() + intentExpiryMs],
+		);
+		return writerId;
+	}
+
+	async function releaseBlobIntent(connection, digest, writerId) {
+		await connection.query(
+			`DELETE FROM ${blobGcTables.intents} WHERE workspace_id = $1 AND digest = $2 AND writer_id = $3`,
+			[workspaceId, digest, writerId],
+		);
+	}
+
+	/**
+	 * Runs `action(connection, blob)` for a staged upload without holding the connection
+	 * across the network: stage (disk, no connection), short section that registers the
+	 * write intent, the S3 upload, then the real transaction which releases the intent and
+	 * commits the metadata. If the process dies mid-flight the intent expires after
+	 * `intentExpiryMs` and the orphan becomes collectable, which is the point.
+	 */
+	async function withStagedBlob(source, maxBytes, action) {
+		const staged = await blobs.stage(source, maxBytes);
+		try {
+			const writerId = await transaction(connection => registerBlobIntent(connection, staged.digest));
+			let uploaded;
+			try {
+				uploaded = await blobs.upload(staged);
+			} catch (error) {
+				await transaction(connection => releaseBlobIntent(connection, staged.digest, writerId)).catch(() => {});
+				throw error;
+			}
+			try {
+				return await action(connection => releaseBlobIntent(connection, staged.digest, writerId), staged);
+			} catch (error) {
+				await transaction(connection => releaseBlobIntent(connection, staged.digest, writerId)).catch(() => {});
+				// The object this call created references nothing now. Removing it keeps an
+				// aborted write from leaving a blob the collector cannot attribute.
+				if (uploaded.created) {
+					await blobs.remove(staged.digest).catch(() => {});
+				}
+				throw error;
+			}
+		} finally {
+			await blobs.discard(staged);
+		}
+	}
+
 	/**
 	 * A consistent read of the whole workspace. The snapshot flow needs the head seq and the
 	 * entry tree from ONE view: REPEATABLE READ gives that, READ ONLY keeps a long snapshot
@@ -329,7 +387,23 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 	}
 
 	/** The stored answer of a write, rendered exactly as the first attempt was (§5.2). */
-	function replayResponse(previousAttempt) {
+		/**
+ * The rollback payload, rebuilt from the stored changes. A replay used to return only
+ * `{ path }`, dropping `fileId`, `revisionId`, `size` and `etag`, so a client that
+ * retried after a timeout lost the new version it had just created.
+ */
+function rollbackBody(target, changes) {
+	const last = changes.at(-1) ?? {};
+	return {
+		path: last.path ?? target,
+		fileId: last.fileId,
+		revisionId: last.revisionId,
+		size: last.size ?? last.sizeBytes,
+		etag: last.revisionId ? etag(last.revisionId) : undefined,
+	};
+}
+
+function replayResponse(previousAttempt) {
 		return {
 			replayed: true,
 			conflict: previousAttempt.changes.some(row => row.kind === 'file.conflicted'),
@@ -646,6 +720,23 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 				if (!sync) {
 					continue;
 				}
+				// Ancestors rebuilt by the restore are real entries now, so the change stream
+				// has to carry them too. Reporting only `entry.restored` left a client's tree
+				// missing the directories the server had just created for it.
+				for (const path of entry.createdParents ?? []) {
+					const created = await findEntry(connection, path);
+					changes.push(await append(connection, {
+						kind: 'directory.created',
+						entryKind: directory,
+						path,
+						fileId: created?.file_id,
+						revisionId: created?.revision_id,
+						trashId: item.id,
+						opId,
+						deviceId: sync.device,
+						...(changes.length ? {} : keyFields(sync)),
+					}));
+				}
 				for (const row of entry.restored) {
 					changes.push(await append(connection, {
 						// The change-kind enum has no directory.restored, so a restored directory
@@ -758,12 +849,21 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 		})];
 	}
 
-	async function rollbackEntries(connection, target, revision, expectedEtag, { opId, deviceId, at, key }) {
+	async function rollbackEntries(connection, target, revision, expectedEtag, { opId, deviceId, at, key, expectedFileId }) {
 		const current = await requiredEntry(connection, target, file);
 		if (!ifMatchHolds(expectedEtag, etag(current.revision_id))) {
 			// §8 has no rollback-specific stale rule, so the mount endpoint's 412 is reused:
 			// nothing was written, which is exactly what 412 promises.
 			throw new WorkspaceError(412, 'FileChanged');
+		}
+		// The revision was read before the row lock was taken. If the path was deleted and
+		// recreated in the meantime, `current` is a different file and writing this
+		// revision here would graft one file's history onto another.
+		if (expectedFileId && current.file_id !== expectedFileId) {
+			throw new WorkspaceError(412, 'FileChanged');
+		}
+		if (revision.revision_id === current.revision_id) {
+			throw new WorkspaceError(409, 'RevisionIsCurrent');
 		}
 		const result = await writeVersion(connection, target, current, { digest: revision.sha256, size: Number(revision.size_bytes) });
 		const change = await append(connection, {
@@ -850,42 +950,80 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 				throw new Error('Open the destination workspace in import mode.');
 			}
 			const counts = { files: 0, directories: 0, bytes: 0, skipped: 0 };
-			await transaction(async connection => {
-				const result = await connection.query(`
-					INSERT INTO ${workspaces} VALUES ($1, $2) ON CONFLICT DO NOTHING
-				`, [workspaceId, Date.now()]);
-				if (result.rowCount !== 1) {
-					throw new Error('The import destination already exists. Use a new workspace ID.');
-				}
-				async function importEntry(source, path) {
-					const stat = await lstat(source);
-					const time = { created: Math.trunc(stat.birthtimeMs || stat.ctimeMs), modified: Math.trunc(stat.mtimeMs) };
-					if (stat.isDirectory()) {
-						await addEntry(connection, path, directory, time);
-						counts.directories++;
-						for (const name of (await readdir(source)).sort()) {
-							await importEntry(join(source, name), normalizeWorkspacePath(path + '/' + name));
-						}
-					} else if (stat.isFile()) {
-						const stream = createReadStream(source);
-						try {
-							const blob = await blobs.put(stream, maxBytes);
-							await writeVersion(connection, path, undefined, blob, time);
-							counts.files++;
-							counts.bytes += blob.size;
-						} finally {
-							stream.destroy();
-						}
-					} else {
-						counts.skipped++;
+			// Enumerate and upload first, describing the tree in memory. The previous version
+			// uploaded every object inside one metadata transaction: an error halfway through
+			// rolled the metadata back and left every uploaded object orphaned, invisible to
+			// the collector because the workspace row never existed.
+			const plan = [];
+			async function walk(source, path) {
+				const stat = await lstat(source);
+				const time = { created: Math.trunc(stat.birthtimeMs || stat.ctimeMs), modified: Math.trunc(stat.mtimeMs) };
+				if (stat.isDirectory()) {
+					plan.push({ kind: 'directory', path, time });
+					for (const name of (await readdir(source)).sort()) {
+						await walk(join(source, name), normalizeWorkspacePath(path + '/' + name));
 					}
+					return;
 				}
-				await importEntry(root, '/');
+				if (!stat.isFile()) {
+					counts.skipped++;
+					return;
+				}
+				const stream = createReadStream(source);
+				let staged;
+				try {
+					staged = await blobs.stage(stream, maxBytes);
+				} finally {
+					stream.destroy();
+				}
+				plan.push({ kind: 'file', path, time, staged });
+			}
+			const uploaded = [];
+			try {
+				await walk(root, '/');
+				for (const step of plan) {
+					if (step.kind !== 'file') continue;
+					// Same intent + upload ordering as the live write path, so a concurrent
+					// collector can never take these bytes before the metadata commits.
+					step.writerId = await transaction(connection => registerBlobIntent(connection, step.staged.digest));
+					const result = await blobs.upload(step.staged);
+					if (result.created) uploaded.push(step.staged.digest);
+				}
+				await transaction(async connection => {
+					const result = await connection.query(`
+						INSERT INTO ${workspaces} VALUES ($1, $2) ON CONFLICT DO NOTHING
+					`, [workspaceId, Date.now()]);
+					if (result.rowCount !== 1) {
+						throw new Error('The import destination already exists. Use a new workspace ID.');
+					}
+					for (const step of plan) {
+						if (step.kind === 'directory') {
+							await addEntry(connection, step.path, directory, step.time);
+							counts.directories++;
+							continue;
+						}
+						const blob = { digest: step.staged.digest, size: step.staged.size };
+						await writeVersion(connection, step.path, undefined, blob, step.time);
+						counts.files++;
+						counts.bytes += blob.size;
+					}
 					// Import creates a baseline rather than individual sync events. Seed the
 					// derived search queue in the same transaction as the imported entries.
 					const files = await listIndexableFiles(connection, workspaceId);
 					await enqueueSearchBaseline(connection, workspaceId, files);
-			});
+				});
+			} catch (error) {
+				// Compensation is scoped to the objects this attempt created, so re-running an
+				// import over a workspace that already held those blobs deletes nothing extra.
+				for (const digest of uploaded) {
+					await blobs.remove(digest).catch(() => {});
+				}
+				throw error;
+			} finally {
+				for (const step of plan) {
+					if (step.staged) await blobs.discard(step.staged);
+				}
+			}
 			return counts;
 		},
 
@@ -960,7 +1098,9 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 			return transaction(async connection => {
 				await blobs.verify(revision.sha256, Number(revision.size_bytes));
 				await ensureWorkspace(connection, true);
-				const { result, changes } = await rollbackEntries(connection, target, revision, expectedEtag, { opId: randomUUID() });
+				const { result, changes } = await rollbackEntries(connection, target, revision, expectedEtag, {
+					opId: randomUUID(), expectedFileId: original.file_id,
+				});
 				await maintain(connection, changes.at(-1).seq);
 				return result;
 			});
@@ -1039,6 +1179,14 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 			const snapshot = await transaction(async connection => {
 				await ensureWorkspace(connection, false);
 				await trimSnapshots(connection, workspaceId, now);
+				// A snapshot is only a cache of the tree at one seq, and every read tier of the
+				// workspace can ask for one. Reusing a live snapshot for the same seq keeps a
+				// read-only member from writing a fresh copy of a 100k-entry workspace on every
+				// request, which was unbounded storage growth for the cheapest permission.
+				const reusable = await reusableSnapshot(connection, workspaceId, captured.seq, now);
+				if (reusable) {
+					return reusable;
+				}
 				return materializeSnapshot(connection, {
 					workspaceId, seq: captured.seq, entries: captured.entries, nowMs: now,
 				});
@@ -1084,10 +1232,12 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 		 */
 		async syncPutFile({ path, mode, baseRevision, idempotencyKey, device, source, maxBytes }) {
 			const target = nonRoot(path);
-			const replayed = await transaction(async connection => {
-				// Keep the uploaded bytes and their new references inside the GC fence.
-				// The workspace row is locked after the upload, so other writers can still stream.
-				const blob = await blobs.put(source, maxBytes);
+			// The upload runs before the transaction and the connection is only taken once
+			// the bytes are on disk and in the bucket. Holding a connection (and the
+			// workspace lock) across a 512 MiB `PutObject` is what let eight slow uploads
+			// starve every other request in the workspace.
+			const replayed = await withStagedBlob(source, maxBytes, async (release, blob) => transaction(async connection => {
+				await release(connection);
 				const fingerprint = idempotencyFingerprint({
 					method: 'PUT', path: target, baseRevision, digest: blob.digest, size: blob.size, device, mode,
 				});
@@ -1177,9 +1327,11 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 				});
 				await maintain(connection, conflicted.seq);
 				return { replayed: false, created: true, changes: [saved, conflicted], opId, conflict: true };
-			});
+			}));
 			return {
-				status: replayed.replayed ? 200 : (replayed.conflict ? 409 : (replayed.created ? 201 : 200)),
+				// A conflict stays a conflict on replay: returning 200 for a request whose first
+				// attempt answered 409 made the client treat a conflict copy as a plain save.
+				status: replayed.conflict ? 409 : (replayed.replayed ? 200 : (replayed.created ? 201 : 200)),
 				body: replayed.conflict
 					? conflictBody(replayed.changes, replayed.replayed)
 					: uploadBody(replayed.changes.at(-1), replayed.replayed),
@@ -1264,18 +1416,22 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 			return {
 				status: 200,
 				body: batchBody(changes, result.replayed, changes => ({
-					restored: result.restored.map(item => item.path),
+					// A replayed restore returns only the stored changes. Deriving the paths
+					// from those keeps the replay response identical to the first one; reading
+					// `result.restored` here threw on `undefined.map` for every retry.
+					restored: (result.restored ?? changes.map(change => ({ path: change.path })))
+						.map(item => item.path),
 					paths: changes.map(change => change.path),
 				})),
 			};
 		},
 
-		/** POST /sync/v1/rollback — file.rolledback with the NEW revision id (§8.6, §9.11). */
+		/** POST /sync/v1/rollback — `file.rolledback` with the NEW revision id (§8.6, §9.11). */
 		async syncRollback({ path, revisionId, baseRevision, idempotencyKey, fingerprint, device }) {
 			const target = nonRoot(path);
 			const answered = await replayFirst({ idempotencyKey, fingerprint });
 			if (answered) {
-				return { status: 200, body: batchBody(answered.changes, true, changes => ({ path: changes.at(-1).path })) };
+				return { status: 200, body: batchBody(answered.changes, true, changes => rollbackBody(target, changes)) };
 			}
 			const original = await requiredEntry(pool, target, file);
 			const revision = await findRevision(pool, original, revisionId);
@@ -1289,11 +1445,12 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 					? await replayChanges(connection, workspaceId, { idempotencyKey, fingerprint })
 					: undefined;
 				if (replay) {
-					return { status: 200, body: batchBody(replay.changes, true, changes => ({ path: changes.at(-1).path })) };
+					return { status: 200, body: batchBody(replay.changes, true, changes => rollbackBody(target, changes)) };
 				}
 				const { result, changes } = await rollbackEntries(
 					connection, target, revision, etag(baseRevision), {
 						opId: randomUUID(), deviceId: device, key: { idempotencyKey, fingerprint },
+						expectedFileId: original.file_id,
 					},
 				);
 				await maintain(connection, changes.at(-1).seq);
@@ -1458,9 +1615,10 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 				}
 				return previous;
 			}
+			// Validate before spending bytes, then upload outside the transaction.
 			await check(pool);
-			return transaction(async connection => {
-				const blob = await blobs.put(source, options.maxBytes);
+			return withStagedBlob(source, options.maxBytes, async (release, blob) => transaction(async connection => {
+				await release(connection);
 				await ensureWorkspace(connection, true);
 				const previous = await check(connection);
 				const now = Date.now();
@@ -1480,7 +1638,7 @@ export async function openRustfsWorkspace(workspaceId, { importing = false, crea
 				});
 				await maintain(connection, change.seq);
 				return result;
-			});
+			}));
 		},
 
 		createDirectory(path) {

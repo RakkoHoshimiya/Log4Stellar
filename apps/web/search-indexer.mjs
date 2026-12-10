@@ -22,8 +22,6 @@ import {
 	searchTables,
 } from './search-store.mjs';
 
-const decoder = new TextDecoder('utf-8', { fatal: false });
-
 /**
  * Extracts the searchable text of a Markdown note. The original bytes are never
  * modified: this only produces the derived copy that goes into the index, capped at
@@ -38,10 +36,13 @@ export function extractMarkdown(bytes, { maxBytes = searchLimits.maxDocumentByte
 	const buffer = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes ?? []);
 	const truncated = buffer.byteLength > maxBytes;
 	const slice = truncated ? buffer.subarray(0, maxBytes) : buffer;
-	// A byte cap can cut a multi-byte character in half; TextDecoder drops the
-	// incomplete tail instead of inserting a replacement character, so a Chinese note
-	// that crosses the cap keeps a clean last character.
-	let text = decoder.decode(slice, { stream: truncated });
+	// A byte cap can cut a multi-byte character in half. Cut back to the last complete
+	// UTF-8 sequence so a Chinese note that crosses the cap keeps a clean last character,
+	// then decode with a decoder private to this call: a shared instance used with
+	// `{ stream: true }` kept the incomplete tail alive and prepended it to the *next*
+	// document indexed, which could belong to another workspace.
+	const usable = truncated ? slice.subarray(0, utf8Boundary(slice)) : slice;
+	let text = new TextDecoder('utf-8', { fatal: false }).decode(usable);
 	text = text.replace(/\r\n?/g, '\n').replace(/\u0000/g, '');
 	let title = '';
 	const lines = text.split('\n');
@@ -140,39 +141,65 @@ export function matchFromRow(row, query) {
  */
 export async function applyIndexJob(job, scope) {
 	const { backend, withTransaction } = scope;
-	return withTransaction(async connection => {
-		const source = await findIndexedSource(connection, job.workspaceId, job.fileId);
-		if (source === undefined) {
-			// The file is gone: the delete half of the job is what the queue meant, so
-			// applying it as a delete is correct regardless of the recorded operation.
-			return applyJob(connection, job, undefined);
+	// Read the metadata in one short transaction, then release the connection: fetching
+	// and decoding the object used to happen inside it, so a large or slow object held a
+	// pooled connection for the whole read and the pool starved under load.
+	const source = await withTransaction(connection => findIndexedSource(connection, job.workspaceId, job.fileId));
+	if (source === undefined) {
+		// The file is gone: the delete half of the job is what the queue meant, so
+		// applying it as a delete is correct regardless of the recorded operation.
+		return withTransaction(connection => applyJob(connection, job, undefined));
+	}
+	if (job.operation === 'delete') {
+		// A delete job for a file that still exists means a newer change already
+		// brought it back; the row was superseded and is dropped.
+		return withTransaction(connection => applyJob(connection, job, undefined));
+	}
+	let document;
+	try {
+		const opened = await backend.openRead(source.path);
+		const bytes = await readAll(opened);
+		const extracted = extractMarkdown(bytes);
+		document = {
+			revisionId: source.revisionId,
+			path: source.path,
+			title: extracted.title || basename(source.path),
+			body: extracted.body,
+			truncated: extracted.truncated,
+		};
+	} catch (error) {
+		if (error && error.status === 404) {
+			// The file was removed between the metadata read and the object read.
+			return withTransaction(connection => applyJob(connection, job, undefined));
 		}
-		if (job.operation === 'delete') {
-			// A delete job for a file that still exists means a newer change already
-			// brought it back; the row was superseded and is dropped.
-			return applyJob(connection, job, undefined);
+		throw error;
+	}
+	return withTransaction(connection => applyJob(connection, job, document));
+}
+
+/**
+ * The length of `bytes` cut back to a complete UTF-8 sequence. Continuation bytes and a
+ * truncated lead byte at the tail are dropped, so the decoded text ends on a whole
+ * character instead of `\uFFFD`.
+ */
+export function utf8Boundary(bytes) {
+	let end = bytes.length;
+	let back = 0;
+	while (end > 0 && back < 4) {
+		const byte = bytes[end - 1];
+		if ((byte & 0x80) === 0) {
+			// ASCII: a complete one-byte sequence.
+			return end;
 		}
-		let document;
-		try {
-			const opened = await backend.openRead(source.path);
-			const bytes = await readAll(opened);
-			const extracted = extractMarkdown(bytes);
-			document = {
-				revisionId: source.revisionId,
-				path: source.path,
-				title: extracted.title || basename(source.path),
-				body: extracted.body,
-				truncated: extracted.truncated,
-			};
-		} catch (error) {
-			if (error && error.status === 404) {
-				// The file was removed between the metadata read and the object read.
-				return applyJob(connection, job, undefined);
-			}
-			throw error;
+		if ((byte & 0xc0) === 0xc0) {
+			// A lead byte: the sequence is complete only if it has all of its continuations.
+			const needed = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : 2;
+			return end - 1 - back + needed === end ? end : end - 1 - back;
 		}
-		return applyJob(connection, job, document);
-	});
+		end -= 1;
+		back += 1;
+	}
+	return end;
 }
 
 function basename(path) {
@@ -182,17 +209,30 @@ function basename(path) {
 
 // `stream()` is asynchronous — both object stores hand back a promise of a readable —
 // so the stream is awaited before it is iterated.
-async function readAll(opened) {
+async function readAll(opened, maxBytes = searchLimits.maxDocumentBytes) {
+	// Bounded: the queue only lists file entries, and an entry can be a 512 MiB video.
+	// Buffering that unconditionally was an out-of-memory bug reachable by any upload.
 	const chunks = [];
+	let size = 0;
 	try {
 		const stream = await opened.stream();
 		for await (const chunk of stream) {
-			chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+			const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			size += bytes.length;
+			chunks.push(bytes);
+			if (size > maxBytes) {
+				// Only the first `maxBytes` are indexed; the rest of the object is not read.
+				break;
+			}
+		}
+		if (stream.destroy) {
+			stream.destroy();
 		}
 	} finally {
 		await opened.close?.();
 	}
-	return Buffer.concat(chunks);
+	const joined = Buffer.concat(chunks);
+	return joined.length > maxBytes ? joined.subarray(0, maxBytes) : joined;
 }
 
 /**

@@ -19,11 +19,13 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, mkdtemp, open, rm, stat, writeFile } from 'node:fs/promises';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { dirname, extname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { WorkspaceError } from './workspace-contract.mjs';
-import { officePreviewErrorCodes as codes, looksLikePdf } from './office-preview-contract.mjs';
+import { officePreviewErrorCodes as codes, exportFilterFor, looksLikePdf } from './office-preview-contract.mjs';
 
 /** Where the input copy lives inside one job directory. */
 export function jobInputPath(jobDirectory, extension) {
@@ -134,7 +136,8 @@ export async function convertOfficeToPdf({
 		'--nofirststartwizard',
 		'--nologo',
 		'--convert-to',
-		'pdf:writer_pdf_Export',
+		// Per-family filter: Writer for Word, Calc for Excel, Impress for PowerPoint.
+		exportFilterFor(extname(inputPath).toLowerCase()),
 		'--outdir',
 		outputDirectory,
 		inputPath,
@@ -260,12 +263,29 @@ export async function verifyPdfOutput(path, { maxOutputBytes }) {
 	if (found.size > maxOutputBytes) {
 		throw new WorkspaceError(413, codes.resourceLimit);
 	}
-	const whole = await readFile(path);
-	if (!looksLikePdf(whole.subarray(0, 8), found.size, maxOutputBytes)) {
+	// The file is hashed by streaming, not by `readFile`. Reading it whole to check eight
+	// magic bytes and hash it doubled the peak memory of one conversion (the output budget,
+	// twice over) while `blobs.put` read it a third time.
+	const head = await open(path, 'r');
+	let magic;
+	try {
+		magic = Buffer.alloc(8);
+		const { bytesRead } = await head.read(magic, 0, 8, 0);
+		magic = magic.subarray(0, bytesRead);
+	} finally {
+		await head.close();
+	}
+	if (!looksLikePdf(magic, found.size, maxOutputBytes)) {
 		throw new WorkspaceError(502, codes.unavailable);
 	}
-	const sha256 = createHash('sha256').update(whole).digest('hex');
-	return { size: found.size, sha256 };
+	const hash = createHash('sha256');
+	await pipeline(createReadStream(path), new Transform({
+		transform(chunk, _, done) {
+			hash.update(chunk);
+			done();
+		},
+	}));
+	return { size: found.size, sha256: hash.digest('hex') };
 }
 
 /** A private job directory per attempt, under the preview cache root. */

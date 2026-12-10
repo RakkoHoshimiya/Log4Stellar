@@ -1,5 +1,5 @@
 import { pbkdf2Sync, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { chown, lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 
@@ -181,4 +181,9 @@ export async function privateDirectory(path, uid) {
 	if (!(await lstat(path)).isDirectory()) throw new Error('Persistent service path must be a real directory: ' + path);
 	// Each service receives access to its own mount, without chown on its contents.
 	await chown(path, uid, uid);
+	// `mode` on `mkdir` only applies when the directory is created. A volume the host
+	// pre-created (0755, which is what `docker volume` and a plain `mkdir` give) stayed
+	// world readable, so the config, the database directory and the backups were readable
+	// by any uid in the container.
+	await chmod(path, 0o700);
 }

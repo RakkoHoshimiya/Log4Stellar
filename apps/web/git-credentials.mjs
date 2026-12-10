@@ -18,7 +18,7 @@
 // credential, because the sealed blobs in the database are useless without it.
 
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { gitError, gitSecretLimit } from './git-contract.mjs';
 
@@ -88,6 +88,9 @@ export async function createGitSecret(configPath, { overwrite = false } = {}) {
 	if (overwrite) {
 		await writeFile(target, key + '\n', { mode: 0o600 });
 	} else {
+		// One atomic create-and-write. Creating the file first and writing it afterwards left
+		// a 0-byte `git-secret` behind if the process died in between, and that file is both
+		// unusable (`GitNotConfigured`) and impossible to re-create (`EEXIST`).
 		let handle;
 		try {
 			handle = await open(target, 'wx', 0o600);
@@ -96,10 +99,16 @@ export async function createGitSecret(configPath, { overwrite = false } = {}) {
 				throw gitError('RepositoryImmutable');
 			}
 			throw error;
-		} finally {
-			await handle?.close();
 		}
-		await writeFile(target, key + '\n', { mode: 0o600 });
+		try {
+			await handle.writeFile(key + '\n', 'utf8');
+			await handle.sync();
+		} catch (error) {
+			await handle.close().catch(() => {});
+			await rm(target, { force: true }).catch(() => {});
+			throw error;
+		}
+		await handle.close();
 	}
 	await enforceMode(target);
 	return { path: target };

@@ -24,6 +24,7 @@
 // the single-workspace deployment this release inherits; `legacyTenantId` below names
 // it so a migration can create the matching row instead of inventing a second id.
 
+import { createHash } from 'node:crypto';
 import { WorkspaceError } from './workspace-contract.mjs';
 
 /** The tenant every row written before this release implicitly belongs to. */
@@ -118,7 +119,13 @@ const tenantSchemaStatements = Object.freeze([
 	`CREATE TABLE IF NOT EXISTS tenant_idempotency (
 		key TEXT PRIMARY KEY,
 		tenant_id TEXT NOT NULL,
-		created_ms INTEGER NOT NULL
+		created_ms INTEGER NOT NULL,
+		-- The actor and the request fingerprint are part of the key's identity. A bare,
+		-- global key alone let one administrator replay another's key and receive that
+		-- administrator's tenant, and let the same key with a different name silently
+		-- return the first tenant instead of a conflict.
+		actor_id TEXT,
+		fingerprint TEXT
 	) STRICT`,
 	'CREATE INDEX IF NOT EXISTS tenant_member_user_idx ON tenant_member (user_id, tenant_id)',
 	'CREATE INDEX IF NOT EXISTS tenant_invitation_tenant_idx ON tenant_invitation (tenant_id, issued_ms DESC)',
@@ -236,8 +243,10 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 	const statements = {
 		tenantById: database.prepare('SELECT id, name, status, created_ms AS createdMs FROM tenant WHERE id = ?'),
 		insertTenant: database.prepare('INSERT INTO tenant (id, name, status, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?)'),
-		idempotency: database.prepare('SELECT tenant_id AS tenantId FROM tenant_idempotency WHERE key = ?'),
-		recordIdempotency: database.prepare('INSERT INTO tenant_idempotency (key, tenant_id, created_ms) VALUES (?, ?, ?)'),
+		idempotency: database.prepare(`SELECT tenant_id AS tenantId,
+			(SELECT 1 FROM pragma_table_info('tenant_idempotency') WHERE name='actor_id') IS NOT NULL AS scoped,
+			actor_id AS actorId, fingerprint FROM tenant_idempotency WHERE key = ?`),
+		recordIdempotency: database.prepare('INSERT INTO tenant_idempotency (key, tenant_id, created_ms, actor_id, fingerprint) VALUES (?, ?, ?, ?, ?)'),
 		// Any row present in `tenant_member` with a role is an active membership: there is
 		// no invitation-pending state here, because an invitation that has not been
 		// accepted must not confer anything. `tenant` status is checked separately.
@@ -303,7 +312,7 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 		// and the tenant is left with no administrator (acceptance case T03).
 		listAuditPage: database.prepare(`
 			SELECT id, actor_id AS actorId, action, target, at_ms AS atMs, detail
-			FROM tenant_audit WHERE tenant_id = ? AND id < ?
+			FROM tenant_audit WHERE tenant_id = ? AND id < ? AND (? IS NULL OR action = ?)
 			ORDER BY id DESC
 			LIMIT ?
 		`),
@@ -398,9 +407,18 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 				throw new TypeError('createTenant requires an owner id');
 			}
 			return write(() => {
+				const fingerprint = createHash('sha256')
+					.update(JSON.stringify(['tenant.create', actorId, tenantId, name.trim(), ownerId]))
+					.digest('hex');
 				if (idempotencyKey !== null) {
 					const existing = statements.idempotency.get(idempotencyKey);
 					if (existing) {
+						// A key is only reusable by the same actor with the same request. Anything
+						// else is a different operation reusing a key, which is a conflict.
+						if ((existing.actorId !== undefined && existing.actorId !== actorId)
+							|| (existing.fingerprint !== undefined && existing.fingerprint !== fingerprint)) {
+							throw new WorkspaceError(409, 'VersionConflict');
+						}
 						const tenant = statements.tenantById.get(existing.tenantId);
 						return { tenantId: existing.tenantId, name: tenant?.name ?? name, created: false };
 					}
@@ -413,7 +431,7 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 				statements.insertTenant.run(tenantId, name.trim(), tenantStatuses.active, at, at);
 				statements.insertMember.run(tenantId, ownerId, tenantRoles.admin, at, at);
 				if (idempotencyKey !== null) {
-					statements.recordIdempotency.run(idempotencyKey, tenantId, at);
+					statements.recordIdempotency.run(idempotencyKey, tenantId, at, actorId, fingerprint);
 				}
 				audit(tenantId, actorId, 'tenant.create', ownerId);
 				return { tenantId, name: name.trim(), created: true };
@@ -501,7 +519,6 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 		 * public id, so the store never sees the token and a test can pin both.
 		 */
 		issueInvitation(userId, tenantId, { invitationId, email, role, tokenDigest, lifetimeMs = invitationLifetimeMs, issuedBy = userId }) {
-			requireAdmin(userId, tenantId);
 			if (typeof invitationId !== 'string' || invitationId.length === 0) {
 				throw new TypeError('issueInvitation requires an invitation id');
 			}
@@ -516,6 +533,10 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 				throw new WorkspaceError(400, 'InvalidInvitationLifetime');
 			}
 			return write(() => {
+				// Inside the transaction: checking the administrator role before `BEGIN IMMEDIATE`
+				// left a window in which another process could demote the actor and this call
+				// still issue the invitation under the old authority.
+				requireAdmin(userId, tenantId);
 				const at = now();
 				try {
 					statements.insertInvitation.run(invitationId, tenantId, email.trim().toLowerCase(), level, tokenDigest, issuedBy, at, at + lifetimeMs);
@@ -547,6 +568,13 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 				if (!invitation) {
 					throw concealed();
 				}
+				// A suspended tenant is concealed everywhere else, so its invitation must not be
+				// redeemable either: otherwise the response confirms the tenant exists and grants
+				// a membership to a tenant the rest of the API hides.
+				const tenant = statements.tenantById.get(invitation.tenantId);
+				if (!tenant || tenant.status !== tenantStatuses.active) {
+					throw concealed();
+				}
 				const at = now();
 				const consumed = statements.consumeInvitation.run(at, userId, invitation.id, at);
 				if (consumed.changes !== 1) {
@@ -568,8 +596,8 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 		},
 
 		revokeInvitation(userId, tenantId, invitationId) {
-			requireAdmin(userId, tenantId);
 			return write(() => {
+				requireAdmin(userId, tenantId);
 				const at = now();
 				const changes = statements.revokeInvitation.run(at, tenantId, invitationId, at).changes;
 				if (changes !== 1) {
@@ -588,12 +616,12 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 		 * the second one sees the first one's commit.
 		 */
 		changeTenantRole(userId, tenantId, targetUserId, { role, expectedVersion }) {
-			requireAdmin(userId, tenantId);
 			const level = normalizeTenantRole(role);
 			if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
 				throw new WorkspaceError(400, 'InvalidVersion');
 			}
 			return write(() => {
+				requireAdmin(userId, tenantId);
 				const target = statements.memberRole.get(tenantId, targetUserId);
 				if (!target) {
 					throw new WorkspaceError(404, 'NotFound');
@@ -617,11 +645,11 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 		},
 
 		revokeTenantMember(userId, tenantId, targetUserId, { expectedVersion } = {}) {
-			requireAdmin(userId, tenantId);
 			if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
 				throw new WorkspaceError(400, 'InvalidVersion');
 			}
 			return write(() => {
+				requireAdmin(userId, tenantId);
 				const target = statements.memberRole.get(tenantId, targetUserId);
 				if (!target) {
 					throw new WorkspaceError(404, 'NotFound');
@@ -649,9 +677,10 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 			requireAdmin(userId, tenantId);
 			const size = Math.min(Math.max(Number(limit) || 100, 1), 500);
 			const last = Number.isInteger(cursor) && cursor > 0 ? cursor : (statements.lastAuditId.get(tenantId).last ?? 0) + 1;
-			const rows = statements.listAuditPage.all(tenantId, last, size + 1);
-			const filtered = action === null ? rows : rows.filter(row => row.action === action);
-			const page = filtered.slice(0, size).map(row => ({
+			// `action` is filtered in SQL. Filtering the page in memory and then deriving the
+			// cursor from the survivors crashed on an empty page and made the cursor skip rows.
+			const rows = statements.listAuditPage.all(tenantId, last, action, action, size + 1);
+			const page = rows.slice(0, size).map(row => ({
 				id: row.id,
 				actorId: row.actorId,
 				action: row.action,
@@ -661,7 +690,7 @@ export function openTenantStore({ database, now = Date.now } = {}) {
 			}));
 			return {
 				entries: page,
-				nextCursor: rows.length > size ? page[page.length - 1].id : null,
+				nextCursor: rows.length > size ? page.at(-1).id : null,
 			};
 		},
 	};

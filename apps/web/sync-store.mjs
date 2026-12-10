@@ -172,8 +172,10 @@ export async function readChangesPage(connection, workspaceId, { fromSeq, limit 
 }
 
 /** One immutable snapshot of the working tree, taken inside the caller's REPEATABLE READ read. */
-export async function readTreeForSnapshot(connection, workspaceId) {
+export async function readTreeForSnapshot(connection, workspaceId, limit = syncRetention.maxSnapshotEntries + 1) {
 	const head = await readHead(connection, workspaceId);
+	// `LIMIT` is what keeps a workspace with a million entries from being read into memory
+	// only to be rejected afterwards. One row past the cap is enough to know it is over.
 	const { rows } = await connection.query(`
 		SELECT e.path, e.kind, e.file_id, e.revision_id, e.modified_ms, v.sha256, v.size_bytes
 		FROM log4stellar.storage_entries e
@@ -181,7 +183,8 @@ export async function readTreeForSnapshot(connection, workspaceId) {
 			USING (workspace_id, file_id, revision_id)
 		WHERE e.workspace_id = $1
 		ORDER BY e.path
-	`, [workspaceId]);
+		LIMIT $2
+	`, [workspaceId, limit]);
 	return { seq: head.seq, retainedFloor: head.retainedFloor, entries: rows };
 }
 
@@ -300,11 +303,43 @@ export async function trimChanges(connection, workspaceId, {
 }
 
 /** Expired snapshot pages are unreachable, so their rows are dropped opportunistically. */
-export async function trimSnapshots(connection, workspaceId, nowMs = Date.now()) {
+export async function trimSnapshots(connection, workspaceId, nowMs = Date.now(), keep = syncRetention.maxLiveSnapshots) {
 	const { rowCount } = await connection.query(`
 		DELETE FROM ${syncTables.snapshots} WHERE workspace_id = $1 AND expires_ms < $2
 	`, [workspaceId, nowMs]);
+	// Then the oldest surplus, so the live set stays bounded even inside the TTL window.
+	await connection.query(`
+		DELETE FROM ${syncTables.snapshots}
+		WHERE workspace_id = $1 AND id IN (
+			SELECT id FROM ${syncTables.snapshots} WHERE workspace_id = $1
+			ORDER BY created_ms DESC, id DESC OFFSET $2
+		)
+	`, [workspaceId, keep]);
 	return rowCount;
+}
+
+/**
+ * A live snapshot for the same seq can be reused verbatim: a snapshot is immutable and
+ * keyed by the head seq it was taken at, so reusing it changes nothing a client sees.
+ */
+export async function reusableSnapshot(connection, workspaceId, seq, nowMs = Date.now()) {
+	const { rows } = await connection.query(`
+		SELECT id, workspace_id, seq, entry_count, created_ms, expires_ms
+		FROM ${syncTables.snapshots}
+		WHERE workspace_id = $1 AND seq = $2 AND expires_ms > $3
+		ORDER BY created_ms DESC, id DESC LIMIT 1
+	`, [workspaceId, seq, nowMs]);
+	const row = rows[0];
+	if (!row) {
+		return undefined;
+	}
+	return {
+		snapshotId: row.id,
+		workspaceId: row.workspace_id,
+		seq: Number(row.seq),
+		entryCount: Number(row.entry_count),
+		expiresMs: Number(row.expires_ms),
+	};
 }
 
 export { changeJson, snapshotEntryJson };

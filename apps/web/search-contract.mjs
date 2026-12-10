@@ -8,7 +8,7 @@
 // query and the index generation it was produced by, because the document set can
 // change under a client that keeps paging.
 
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { workspaceCapabilities } from './workspace-access.mjs';
 import { WorkspaceError } from './workspace-contract.mjs';
 
@@ -87,6 +87,8 @@ export const searchLimits = Object.freeze({
 	maxPathChars: 4096,
 	cursorMaxLength: 1024,
 	cursorTtlMs: 60 * 60 * 1000,
+	// How many times one file may be retried before its job becomes a dead letter.
+	maxIndexAttempts: 3,
 });
 
 /**
@@ -145,8 +147,15 @@ function fromBase64Url(value) {
 	return Buffer.from(value, 'base64url').toString('utf8');
 }
 
+// A keyed checksum. The previous `sha256(body)` was not a seal: anybody who can read a
+// cursor can recompute it, so a client could hand itself a `fileId` that is not a UUID and
+// turn a bad page request into a PostgreSQL `22P02` (HTTP 500). The key lives in the
+// process, so a forged payload no longer verifies, and the `f` field is also validated as a
+// UUID below because a checksum is not a schema.
+const cursorKey = randomBytes(32);
+
 function tokenChecksum(body) {
-	return createHash('sha256').update(body, 'utf8').digest('hex').slice(0, 16);
+	return createHmac('sha256', cursorKey).update(body, 'utf8').digest('hex').slice(0, 32);
 }
 
 function joinToken(body) {
@@ -212,6 +221,7 @@ export function decodeSearchCursor(value, { workspaceId, generation, query, nowM
 		|| typeof payload.q !== 'string'
 		|| typeof payload.p !== 'string'
 		|| typeof payload.f !== 'string'
+		|| !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(payload.f)
 		|| !Number.isSafeInteger(payload.e)) {
 		throw searchError('InvalidCursor');
 	}

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
@@ -29,12 +29,72 @@ async function collect(stream, limit) {
 	}
 }
 
-function extract(program, args, bytes, timeout = 5500) {
+// The sandbox script runs a container. `SIGKILL` to the wrapper means its `EXIT` trap
+// never runs, so the container outlives the request and the job directory (up to 24 MiB
+// of the user's file) stays behind. Send `SIGTERM` to the whole process group first —
+// that is what the script's trap needs — and only escalate after a grace period.
+const runnerGraceMs = 3000;
+
+function extract(program, args, bytes, timeout = 5500, { coldStart = false } = {}) {
 	return new Promise((resolve, reject) => {
-		const child = execFile(program, args, { timeout, killSignal: 'SIGKILL', maxBuffer: textLimit * 4 + 4096 },
-			(error, stdout) => error ? reject(error) : resolve(stdout.slice(0, textLimit)));
+		const child = spawn(program, args, {
+			stdio: ['pipe', 'pipe', 'pipe'],
+			// Own process group, so `timeout` inside the script and the container helper it
+			// starts are signalled together with the wrapper.
+			detached: process.platform !== 'win32',
+		});
+		const chunks = [];
+		let size = 0;
+		let settled = false;
+		const settle = (error, text) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			clearTimeout(escalation);
+			if (error) reject(error);
+			else resolve(text);
+		};
+		const signal = name => {
+			try {
+				if (process.platform !== 'win32' && child.pid) {
+					process.kill(-child.pid, name);
+					return;
+				}
+			} catch {
+				// The group is already gone; fall back to the single process.
+			}
+			try {
+				child.kill(name);
+			} catch {
+				// Nothing left to signal.
+			}
+		};
+		const escalation = { clear: () => {} };
+		const timer = setTimeout(() => {
+			const error = Object.assign(new Error('Search extraction timed out.'), { code: 'SEARCH_TIMEOUT' });
+			signal('SIGTERM');
+			const killTimer = setTimeout(() => {
+				signal('SIGKILL');
+				settle(error);
+			}, runnerGraceMs);
+			escalation.clear = () => clearTimeout(killTimer);
+		}, timeout);
+		child.stdout.on('data', chunk => {
+			size += chunk.length;
+			if (size <= textLimit * 4) chunks.push(chunk);
+		});
+		child.stderr.on('data', () => {});
+		child.on('error', error => settle(error));
+		child.on('close', code => {
+			if (code === 0 || settled) {
+				settle(null, Buffer.concat(chunks).toString('utf8').slice(0, textLimit));
+				return;
+			}
+			settle(Object.assign(new Error('Search extraction failed with code ' + code), { code: 'SEARCH_FAILED' }));
+		});
 		child.stdin.on('error', () => {});
 		child.stdin.end(bytes);
+		void coldStart;
 	});
 }
 
@@ -53,11 +113,14 @@ export async function extractSearchText(format, opened, formatRunner) {
 			fileURLToPath(new URL('./extract-pdf-text.mjs', import.meta.url))], data);
 
 		if (text.trim() || !formatRunner) return text;
-		const recognized = await extract(formatRunner, ['ocr-pdf'], data, 18_000);
+		// The script's own budget is 14s + a 1s kill-after; the outer limit has to leave
+		// room for the container start and the SIGTERM cleanup above, or every slow PDF
+		// is killed before the script can tear itself down.
+		const recognized = await extract(formatRunner, ['ocr-pdf'], data, 22_000);
 		return recognized.replace(/(\p{Script=Han})[ \t]+(?=\p{Script=Han})/gu, '$1');
 	}
 	if (legacyFormats.has(format)) {
-		return extract(formatRunner, [format], data, 18_000);
+		return extract(formatRunner, [format], data, 22_000);
 	}
 	return extract('python3', ['-I', fileURLToPath(new URL('./extract-office-text.py', import.meta.url)), format], data);
 }

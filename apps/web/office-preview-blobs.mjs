@@ -180,12 +180,16 @@ export async function openPreviewBlobs({ directory = previewCacheRoot(), maxByte
 		 * delete an object it was not handed. A recently touched row is never taken
 		 * while an older one is available.
 		 */
-		async evict({ wantedBytes, budgetBytes, listCandidates, markEvicted, keep }) {
+		async evict({ wantedBytes, budgetBytes, listCandidates, markEvicted, keep, held = null }) {
 			if (!(wantedBytes > 0)) {
 				return { evicted: 0, freedBytes: 0 };
 			}
 			const candidates = await listCandidates();
-			let remaining = await this.usage();
+			// The budget is per workspace and so is `held`. Measuring the whole shared cache
+			// directory instead compared one workspace's budget against every workspace's
+			// bytes, so the first eviction in a multi-workspace deployment wiped out the
+			// entire ready set of the workspace being converted.
+			let remaining = Number.isFinite(held) ? held : await this.usage();
 			let evicted = 0;
 			let freedBytes = 0;
 			for (const candidate of candidates) {

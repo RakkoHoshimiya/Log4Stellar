@@ -199,11 +199,15 @@ export async function applyJob(connection, job, document, nowMs = Date.now()) {
 }
 
 export async function requeueIndexJob(connection, job, nowMs = Date.now()) {
+	// Past the attempt cap the job becomes a dead letter instead of going back to
+	// `pending`: a file that always fails used to be re-claimed as the oldest job on
+	// every single drain, forever.
 	await connection.query(
 		`UPDATE ${searchTables.jobs}
-		SET status = 'pending', attempts = attempts + 1, updated_ms = $4
+		SET status = CASE WHEN attempts + 1 >= $5 THEN 'failed' ELSE 'pending' END,
+			attempts = attempts + 1, updated_ms = $4
 		WHERE workspace_id = $1 AND file_id = $2 AND desired_seq = $3`,
-		[job.workspaceId, job.fileId, job.desiredSeq, nowMs],
+		[job.workspaceId, job.fileId, job.desiredSeq, nowMs, searchLimits.maxIndexAttempts],
 	);
 }
 
@@ -218,6 +222,7 @@ export async function claimIndexJobs(connection, workspaceId, { limit = 25, nowM
 			SELECT workspace_id, file_id FROM ${searchTables.jobs}
 			WHERE workspace_id = $1
 				AND (status = 'pending' OR (status = 'running' AND updated_ms <= $2))
+				-- A dead letter ('failed') is never claimable again.
 			ORDER BY queued_ms, file_id
 			LIMIT $3
 		)
@@ -271,11 +276,14 @@ export async function findIndexedSource(connection, workspaceId, fileId) {
 }
 
 export async function listIndexableFiles(connection, workspaceId) {
+	// Text formats only. `e.kind = 1` alone also lists every attachment, so the indexer
+	// used to open and buffer video and archive entries it could never extract text from.
 	const { rows } = await connection.query(
 		`SELECT e.file_id, e.path, e.revision_id, v.sha256, v.size_bytes
 		FROM ${searchTables.entries} e
 		LEFT JOIN ${searchTables.versions} v USING (workspace_id, file_id, revision_id)
 		WHERE e.workspace_id = $1 AND e.kind = 1
+			AND (lower(e.path) LIKE '%.md' OR lower(e.path) LIKE '%.markdown' OR lower(e.path) LIKE '%.txt')
 		ORDER BY e.path, e.file_id`,
 		[workspaceId],
 	);
