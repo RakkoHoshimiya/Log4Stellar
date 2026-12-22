@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { authorizeWorkspace } from './workspace-access.mjs';
 import { WorkspaceError } from './workspace-contract.mjs';
-import { serveWorkspaceFile } from './workspace-files.mjs';
+import { serveWorkspaceFile, versionHistoryTruncatedHeader } from './workspace-files.mjs';
 
 const ids = ['67cd53cb-4c6d-4d9e-b204-0f939d31d123', '97393f44-17e2-4e56-9e90-308c638ae206'];
 
@@ -163,4 +163,64 @@ test('the capability matrix only advertises search when the backend implements i
 		async listTrash() { return []; },
 	});
 	assert.equal(withoutSearch.search, false);
+});
+
+test('a version history limit returns the recent window and reports truncation', async () => {
+	const versions = [
+		{ id: 'v3', createdAt: 3, size: 3, current: true, initial: false },
+		{ id: 'v2', createdAt: 2, size: 2, current: false, initial: false },
+		{ id: 'v1', createdAt: 1, size: 1, current: false, initial: true },
+	];
+	const calls = [];
+	const workspace = authorizeWorkspace({
+		async listVersions(...args) {
+			calls.push(args);
+			const limit = args[1];
+			return limit === undefined ? versions : versions.slice(0, limit);
+		},
+	}, { role: 'viewer' });
+
+	// The server asks for one extra row to detect older versions, then strips it. The
+	// current version stays first and is always part of the returned window.
+	const limited = request({
+		method: 'GET', path: '/static/mount/note.md', query: { versions: '1', limit: '2' }, type: 'text/plain', body: '',
+	});
+	await serveWorkspaceFile(limited, workspace, 1024);
+	assert.deepEqual(calls, [['/note.md', 3]]);
+	assert.deepEqual(limited.body, versions.slice(0, 2));
+	assert.equal(limited.headers.get(versionHistoryTruncatedHeader), '1');
+
+	// A window that reaches the initial version is complete and carries no truncation.
+	const complete = request({
+		method: 'GET', path: '/static/mount/note.md', query: { versions: '1', limit: '5' }, type: 'text/plain', body: '',
+	});
+	await serveWorkspaceFile(complete, workspace, 1024);
+	assert.deepEqual(calls.at(-1), ['/note.md', 6]);
+	assert.deepEqual(complete.body, versions);
+	assert.equal(complete.headers.get(versionHistoryTruncatedHeader), undefined);
+
+	// Omitting limit keeps the old unbounded contract for callers that predate it.
+	const full = request({
+		method: 'GET', path: '/static/mount/note.md', query: { versions: '1' }, type: 'text/plain', body: '',
+	});
+	await serveWorkspaceFile(full, workspace, 1024);
+	assert.deepEqual(calls.at(-1), ['/note.md']);
+	assert.deepEqual(full.body, versions);
+	assert.equal(full.headers.get(versionHistoryTruncatedHeader), undefined);
+});
+
+test('a malformed or oversized version history limit is rejected before storage is read', async () => {
+	const workspace = authorizeWorkspace({
+		listVersions() {
+			assert.fail('Invalid input reached the workspace');
+		},
+	}, { role: 'viewer' });
+	for (const limit of ['0', '-1', '1.5', 'abc', '', '1001', '9007199254740993']) {
+		const ctx = request({
+			method: 'GET', path: '/static/mount/note.md', query: { versions: '1', limit }, type: 'text/plain', body: '',
+		});
+		await serveWorkspaceFile(ctx, workspace, 1024);
+		assert.equal(ctx.status, 400, 'limit=' + JSON.stringify(limit));
+		assert.deepEqual(ctx.body, { error: 'InvalidLimit' });
+	}
 });

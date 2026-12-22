@@ -18,10 +18,14 @@ const restoreCommand = 'markdown.documentHistory.restore';
 const compareCommand = 'markdown.documentHistory.compare';
 const saveCommand = 'markdown.documentHistory.save';
 const workspaceScheme = 'vscode-test-web';
+// The panel asks for the most recent window instead of the whole revision chain; the
+// server keeps every version and reports when older ones fall outside the window.
+const versionHistoryWindow = 100;
 
 const historyLabels = {
 	en: {
 		openNote: 'Open a workspace file to view its versions.', empty: 'No saved versions.',
+		olderHidden: 'Showing the most recent {0} versions. Older versions are kept but not listed here.',
 		loadError: 'Version history could not be loaded.', current: 'Current version', initial: 'Initial version',
 		bytes: '{0} bytes', preview: 'Preview Version', revision: 'Revision {0}', openError: 'This version could not be opened.',
 		compare: 'Compare with Current Version', comparison: 'History ↔ Current Saved Version',
@@ -34,6 +38,7 @@ const historyLabels = {
 	},
 	'zh-cn': {
 		openNote: '打开工作区文件以查看其版本。', empty: '暂无保存的版本。',
+		olderHidden: '仅显示最近 {0} 个版本，更早的版本仍保留但未在此列出。',
 		loadError: '无法加载版本历史。', current: '当前版本', initial: '初始版本',
 		bytes: '{0} 字节', preview: '预览版本', revision: '历史版本 {0}', openError: '无法打开这个版本。',
 		compare: '与当前版本对比', comparison: '历史版本 ↔ 当前保存版',
@@ -46,6 +51,7 @@ const historyLabels = {
 	},
 	'zh-tw': {
 		openNote: '開啟工作區檔案以查看其版本。', empty: '沒有已儲存的版本。',
+		olderHidden: '僅顯示最近 {0} 個版本，較早的版本仍保留但未在此列出。',
 		loadError: '無法載入版本記錄。', current: '目前版本', initial: '初始版本',
 		bytes: '{0} 位元組', preview: '預覽版本', revision: '歷史版本 {0}', openError: '無法開啟這個版本。',
 		compare: '與目前版本比較', comparison: '歷史版本 ↔ 目前儲存版',
@@ -58,6 +64,7 @@ const historyLabels = {
 	},
 	ja: {
 		openNote: 'ワークスペースのファイルを開くとバージョンを確認できます。', empty: '保存されたバージョンはありません。',
+		olderHidden: '最新の {0} 件のバージョンのみ表示しています。それ以前のバージョンは保持されていますが、ここには表示されません。',
 		loadError: 'バージョン履歴を読み込めませんでした。', current: '現在のバージョン', initial: '初期バージョン',
 		bytes: '{0} バイト', preview: 'バージョンをプレビュー', revision: '履歴バージョン {0}', openError: 'このバージョンを開けませんでした。',
 		compare: '現在のバージョンと比較', comparison: '履歴 ↔ 現在の保存済みバージョン',
@@ -76,6 +83,11 @@ interface Version {
 	readonly size: number;
 	readonly current: boolean;
 	readonly initial: boolean;
+}
+
+interface VersionHistory {
+	readonly versions: Version[];
+	readonly truncated: boolean;
 }
 
 interface VersionItem extends Version {
@@ -197,15 +209,23 @@ class MarkdownDocumentHistory extends Disposable implements vscode.TreeDataProvi
 		}
 		this.#view.message = undefined;
 		try {
-			const versions = await vscode.commands.executeCommand<Version[]>('log4stellar.workspace.versions', resource);
+			// Older workspace extensions ignore the limit and return the plain array;
+			// accept both shapes so the panel keeps working during a mixed deployment.
+			const history = await vscode.commands.executeCommand<VersionHistory | Version[]>(
+				'log4stellar.workspace.versions', resource, versionHistoryWindow);
 			if (request !== this.#requestId) {
 				return [];
 			}
+			const versions = Array.isArray(history) ? history : history?.versions;
 			const current = versions?.find(version => version.current);
 			if (!versions || !current) {
 				this.#view.message = this.#labels.empty;
 				return [];
 			}
+			// Make it visible that the list is a recent window, not the whole history.
+			this.#view.message = !Array.isArray(history) && history?.truncated
+				? this.#labels.olderHidden.replace('{0}', String(versionHistoryWindow))
+				: undefined;
 			return versions.map(version => ({ ...version, resource, expectedVersion: current.id }));
 		} catch {
 			if (request === this.#requestId) {
@@ -286,7 +306,11 @@ class MarkdownDocumentHistory extends Disposable implements vscode.TreeDataProvi
 		const request = ++this.#compareRequest;
 		const isActive = () => request === this.#compareRequest && this.activeResource()?.toString() === version.resource.toString();
 		try {
-			const versions = await vscode.commands.executeCommand<Version[]>('log4stellar.workspace.versions', version.resource);
+			// Comparing only needs the current version's metadata, so ask for the
+			// smallest possible window instead of the whole chain.
+			const history = await vscode.commands.executeCommand<VersionHistory | Version[]>(
+				'log4stellar.workspace.versions', version.resource, 1);
+			const versions = Array.isArray(history) ? history : history?.versions;
 			const current = versions?.find(candidate => candidate.current);
 			if (!current) {
 				throw new Error(this.#labels.loadError);

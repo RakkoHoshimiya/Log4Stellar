@@ -1,6 +1,10 @@
 const vscode = require('vscode');
 
 const scheme = 'vscode-test-web';
+// A note can accumulate one version per save; the panel and the preview picker only
+// request this recent window so they never walk an unbounded revision chain. Older
+// versions stay on the server and remain reachable through the unbounded API.
+const versionHistoryWindow = 100;
 function accountFromAuthority(authority) {
   return authority.slice('mount-'.length).split('.')[0].toLowerCase();
 }
@@ -138,6 +142,7 @@ const previewLabels = {
 		unavailable: 'The preview service is unavailable. Download the original instead.',
 		missing: 'The file is no longer in this workspace.', denied: 'Your workspace role does not allow this action.',
 		history: 'Choose the version to preview', current: 'Current version', version: 'Version {0}',
+		olderHidden: 'Only the most recent {0} versions are shown.',
 	},
 	'zh-cn': {
 		title: '预览', preparing: '正在准备文档预览…', ready: '预览已就绪。', pollFailed: '无法准备此预览。',
@@ -152,6 +157,7 @@ const previewLabels = {
 		unavailable: '预览服务当前不可用，请下载原件。',
 		missing: '此文件已不在该工作区。', denied: '当前工作区角色没有执行此操作的权限。',
 		history: '选择要预览的版本', current: '当前版本', version: '版本 {0}',
+		olderHidden: '仅显示最近 {0} 个版本。',
 	},
 	'zh-tw': {
 		title: '預覽', preparing: '正在準備文件預覽…', ready: '預覽已就緒。', pollFailed: '無法準備此預覽。',
@@ -166,6 +172,7 @@ const previewLabels = {
 		unavailable: '預覽服務目前無法使用，請下載原始檔。',
 		missing: '此檔案已不在該工作區。', denied: '目前工作區角色沒有執行此操作的權限。',
 		history: '選擇要預覽的版本', current: '目前版本', version: '版本 {0}',
+		olderHidden: '僅顯示最近 {0} 個版本。',
 	},
 	ja: {
 		title: 'プレビュー', preparing: 'ドキュメントのプレビューを準備しています…', ready: 'プレビューの準備ができました。', pollFailed: 'プレビューを準備できませんでした。',
@@ -180,6 +187,7 @@ const previewLabels = {
 		unavailable: 'プレビュー サービスを利用できません。元のファイルをダウンロードしてください。',
 		missing: 'このファイルはワークスペースにありません。', denied: 'ワークスペースのロールではこの操作は許可されていません。',
 		history: 'プレビューするバージョンを選択', current: '現在のバージョン', version: 'バージョン {0}',
+		olderHidden: '最新の {0} 件のバージョンのみ表示しています。',
 	},
 };
 
@@ -707,16 +715,26 @@ async function choosePreviewVersion(provider, uri, labels) {
 	}
 	// The version list is the file API's own history endpoint: a preview must never invent a
 	// revision, and it also must not need a second source of truth for "what versions exist".
-	const versions = await (await provider.request(uri, { versions: '1' })).json().catch(() => []);
+	const response = await provider.request(uri, { versions: '1', limit: String(versionHistoryWindow) });
+	const versions = await response.json().catch(() => []);
 	if (!Array.isArray(versions) || versions.length <= 1) {
 		return null;
 	}
-	const picked = await vscode.window.showQuickPick(versions.map(version => ({
+	const items = versions.map(version => ({
 		label: version.current ? labels.current : labels.version.replace('{0}', String(version.id).slice(0, 8)),
 		description: new Date(version.createdAt).toISOString(),
 		id: version.id,
 		current: version.current === true,
-	})), { title: labels.history, matchOnDescription: true });
+	}));
+	// Presenting the bounded window as the complete history would be misleading. The
+	// separator is not selectable, so it cannot be mistaken for a revision.
+	if (response.headers?.get('X-Log4Stellar-Versions-Truncated') === '1' && vscode.QuickPickItemKind) {
+		items.push({
+			label: labels.olderHidden.replace('{0}', String(versionHistoryWindow)),
+			kind: vscode.QuickPickItemKind.Separator,
+		});
+	}
+	const picked = await vscode.window.showQuickPick(items, { title: labels.history, matchOnDescription: true });
 	if (!picked) {
 		return undefined;
 	}
@@ -1196,8 +1214,23 @@ async function activate(context) {
 		const folder = vscode.workspace.workspaceFolders?.find(item => item.uri.scheme === scheme);
 		return folder ? (await provider.request(folder.uri, { capabilities: '1' })).json() : undefined;
 	}));
-	context.subscriptions.push(vscode.commands.registerCommand('log4stellar.workspace.versions', async uri =>
-		(await provider.request(uri, { versions: '1' })).json()));
+	// Without a limit this keeps returning the plain version array. With one, it returns
+	// `{ versions, truncated }` so a caller can say that older versions are not listed.
+	context.subscriptions.push(vscode.commands.registerCommand('log4stellar.workspace.versions', async (uri, limit) => {
+		const query = { versions: '1' };
+		if (limit !== undefined) {
+			query.limit = String(limit);
+		}
+		const response = await provider.request(uri, query);
+		const versions = await response.json();
+		if (limit === undefined) {
+			return versions;
+		}
+		return {
+			versions,
+			truncated: response.headers?.get('X-Log4Stellar-Versions-Truncated') === '1',
+		};
+	}));
 	context.subscriptions.push(vscode.commands.registerCommand('log4stellar.workspace.revision', async (uri, version) =>
 		(await provider.request(uri, { revision: version })).text()));
 	// Saves a historical revision to the local file system. The bytes never leave this extension,
