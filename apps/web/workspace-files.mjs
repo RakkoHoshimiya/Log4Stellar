@@ -3,6 +3,11 @@ import { capabilityForRequest } from './workspace-access.mjs';
 import { WorkspaceError, ifMatchHolds } from './workspace-contract.mjs';
 
 export const mountPath = '/static/mount';
+// Upper bound for ?versions=1&limit=N. Requests that omit `limit` keep the
+// historical unbounded contract; the workbench always asks for a bounded window.
+export const MAX_VERSION_HISTORY_LIMIT = 1000;
+// Set to '1' when the window was capped and older versions exist outside it.
+export const versionHistoryTruncatedHeader = 'X-Log4Stellar-Versions-Truncated';
 const safeInline = new Set(['.md', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.mp4', '.webm', '.mp3', '.wav']);
 const fileErrors = {
 	ENOENT: [404, 'FileNotFound'],
@@ -172,7 +177,22 @@ export async function serveWorkspaceFile(ctx, workspace, maxBytes) {
 					if (!workspace.listVersions) {
 						throw new WorkspaceError(404, 'FileNotFound');
 					}
-					ctx.body = await workspace.listVersions(path);
+					if (ctx.query.limit === undefined) {
+						ctx.body = await workspace.listVersions(path);
+					} else {
+						const limit = Number(ctx.query.limit);
+						if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_VERSION_HISTORY_LIMIT) {
+							throw new WorkspaceError(400, 'InvalidLimit');
+						}
+						// One extra row tells us whether older versions exist outside the
+						// window without fetching the rest of the chain. The extra row is
+						// stripped before the response leaves the server.
+						const versions = await workspace.listVersions(path, limit + 1);
+						if (versions.length > limit) {
+							ctx.set(versionHistoryTruncatedHeader, '1');
+						}
+						ctx.body = versions.slice(0, limit);
+					}
 				} else if (ctx.query.revision !== undefined) {
 					if (typeof ctx.query.revision !== 'string') {
 						throw new WorkspaceError(400, 'InvalidRevision');

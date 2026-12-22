@@ -170,6 +170,13 @@ app.middleware.unshift(async (ctx, next) => {
 		const configuration = JSON.parse(encoded.replaceAll('&quot;', '"'));
 		configuration.configurationDefaults = {
 			...configuration.configurationDefaults,
+			// Every server write creates a file version, so VS Code's web default
+			// (`files.autoSave: 'afterDelay'` with a 1000 ms delay) would write a version
+			// every second while someone types. Checkpoint when the editor loses focus
+			// instead: switching editors or clicking the explorer saves once, Ctrl+S and
+			// Save All stay immediate, and browser hot-exit draft recovery is independent
+			// of auto-save. This is only a default: an explicit user setting still wins.
+			'files.autoSave': 'onFocusChange',
 			'workbench.colorTheme': 'Dark 2026',
 			'window.autoDetectColorScheme': false,
 			'diffEditor.hideUnchangedRegions.enabled': true,

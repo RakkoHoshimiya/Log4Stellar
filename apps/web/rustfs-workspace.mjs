@@ -1085,7 +1085,14 @@ function replayResponse(previousAttempt) {
 			return readable(await requiredEntry(pool, normalizeWorkspacePath(path), file));
 		},
 
-		async listVersions(path) {
+		// `limit` caps the window to the most recent versions, current first. It is
+		// optional so callers that predate it still receive the complete chain. The
+		// recursive term is depth-bounded as well, so a limited request does not walk
+		// (or materialize) revisions outside the window.
+		async listVersions(path, limit) {
+			if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+				throw new WorkspaceError(400, 'InvalidLimit');
+			}
 			const current = await requiredEntry(pool, normalizeWorkspacePath(path), file);
 			const { rows } = await pool.query(`
 				WITH RECURSIVE history AS (
@@ -1095,9 +1102,10 @@ function replayResponse(previousAttempt) {
 					SELECT v.revision_id, v.parent_revision_id, v.size_bytes, v.created_ms, h.depth + 1
 					FROM ${versions} v JOIN history h ON v.revision_id = h.parent_revision_id
 					WHERE v.workspace_id = $1 AND v.file_id = $2
+					  AND ($4::int IS NULL OR h.depth + 1 < $4::int)
 				)
-				SELECT * FROM history ORDER BY depth
-			`, [workspaceId, current.file_id, current.revision_id]);
+				SELECT * FROM history ORDER BY depth LIMIT $4::int
+			`, [workspaceId, current.file_id, current.revision_id, limit ?? null]);
 			return rows.map(row => ({
 				id: row.revision_id,
 				createdAt: Number(row.created_ms),

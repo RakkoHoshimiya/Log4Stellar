@@ -98,6 +98,25 @@ async function smokeRelease(root) {
 			await setTimeout(175);
 		}
 		assert.equal(login?.status, 200, 'release must boot outside its source checkout');
+		// The app-shell worker, its registration client and the brand assets are
+		// public code/metadata: they must be reachable before signing in.
+		const worker = await get('/service-worker.js');
+		assert.equal(worker.status, 200, 'service worker must be served before the session gate');
+		assert.match(worker.headers['content-type'], /javascript/);
+		assert.equal(worker.headers['service-worker-allowed'], '/');
+		assert.equal(worker.headers['cache-control'], 'no-store');
+		const client = await get('/pwa-client.js');
+		assert.equal(client.status, 200);
+		assert.match(client.headers['content-type'], /javascript/);
+		assert.match(client.body.toString(), /\/service-worker\.js/);
+		assert.equal((await get('/pwa-policy.mjs')).status, 200);
+		const manifest = await get('/manifest.json');
+		assert.equal(manifest.status, 200);
+		assert.match(manifest.headers['content-type'], /manifest\+json/);
+		assert.equal(JSON.parse(manifest.body).name, 'Log4Stellar');
+		const icon = await get('/code-192.png');
+		assert.equal(icon.status, 200);
+		assert.match(icon.headers['content-type'], /image\/png/);
 		assert.equal((await get('/static/mount/Release.md')).status, 401);
 		const protectedSecurity = await get('/account/security');
 		assert.equal(protectedSecurity.status, 303);
@@ -129,6 +148,10 @@ async function smokeRelease(root) {
 		assert.equal((await get('/api/v1/tenants')).status, 401);
 		const html = workbench.body.toString();
 		assert.match(html, /nls\.messages\.zh-cn\.js/);
+		assert.match(html, /id="log4stellar-pwa-client" src="\/pwa-client\.js"/);
+		assert.match(html, /<meta name="apple-mobile-web-app-title" content="Log4Stellar">/);
+		assert.match(html, /<link rel="manifest" href="\/manifest\.json">/);
+		assert.match(html, /<link rel="apple-touch-icon" sizes="192x192" href="\/code-192\.png">/);
 		const config = html.match(/<meta id="vscode-workbench-web-configuration" data-settings="([^"]+)"/);
 		assert.ok(config, 'workbench configuration');
 		const { configurationDefaults } = JSON.parse(config[1].replaceAll('&quot;', '"'));

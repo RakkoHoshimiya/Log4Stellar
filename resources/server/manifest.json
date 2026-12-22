@@ -1,20 +1,32 @@
 {
-	"name": "Code - OSS",
-	"short_name": "Code- OSS",
+	"name": "Log4Stellar",
+	"short_name": "Log4Stellar",
+	"description": "Log4Stellar browser workbench",
 	"start_url": "/",
+	"scope": "/",
 	"lang": "en-US",
 	"display": "standalone",
-	"display_override": ["window-controls-overlay"],
+	"display_override": ["window-controls-overlay", "standalone"],
+	"theme_color": "#12224f",
+	"background_color": "#0b1026",
 	"icons": [
 		{
 			"src": "code-192.png",
 			"type": "image/png",
-			"sizes": "192x192"
+			"sizes": "192x192",
+			"purpose": "any"
 		},
 		{
 			"src": "code-512.png",
 			"type": "image/png",
-			"sizes": "512x512"
+			"sizes": "512x512",
+			"purpose": "any"
+		},
+		{
+			"src": "code-512.png",
+			"type": "image/png",
+			"sizes": "512x512",
+			"purpose": "maskable"
 		}
 	]
 }

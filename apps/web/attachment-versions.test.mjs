@@ -10,7 +10,7 @@ import { Pool } from 'pg';
 import { openRustfsWorkspace } from './rustfs-workspace.mjs';
 import { authorizeWorkspace } from './workspace-access.mjs';
 import { openDirectoryBlobs } from './test-support/directory-blobs.mjs';
-import { mountPath, serveWorkspaceFile } from './workspace-files.mjs';
+import { mountPath, serveWorkspaceFile, versionHistoryTruncatedHeader } from './workspace-files.mjs';
 
 // These tests drive the real PostgreSQL schema against throwaway `l4s-test-*` workspaces and a
 // directory-backed blob store. They are opt-in because CI machines rarely provide the database.
@@ -269,6 +269,47 @@ scenario('restoring a binary attachment reproduces the old revision byte for byt
 		assert.equal(after.length, 3);
 		assert.deepEqual(after.map(version => version.current), [true, false, false]);
 		assert.equal(after[0].id, chain[2].revision_id);
+	});
+});
+
+scenario('version history can be read as a bounded recent window without losing the current version', async () => {
+	await scenarioWorkspace(async ({ workspace }) => {
+		assert.equal((await upload(workspace, '/log.md', Buffer.from('v1'))).status, 201);
+		for (const content of ['v2', 'v3', 'v4']) {
+			assert.equal((await overwrite(workspace, '/log.md', Buffer.from(content))).status, 200);
+		}
+		// v1 (initial) <- v2 <- v3 <- v4 (current).
+		const all = JSON.parse((await request(workspace, { path: '/log.md', query: { versions: '1' } })).body.toString());
+		assert.equal(all.length, 4);
+		assert.deepEqual(all.map(version => version.current), [true, false, false, false]);
+		assert.equal(all.at(-1).initial, true);
+
+		const limited = await request(workspace, { path: '/log.md', query: { versions: '1', limit: '2' } });
+		assert.equal(limited.status, 200);
+		const window = JSON.parse(limited.body.toString());
+		assert.equal(window.length, 2);
+		assert.deepEqual(window.map(version => version.id), all.slice(0, 2).map(version => version.id));
+		assert.equal(window[0].current, true, 'the current version is always in the window');
+		assert.equal(limited.headers.get(versionHistoryTruncatedHeader.toLowerCase()), '1');
+
+		const one = await request(workspace, { path: '/log.md', query: { versions: '1', limit: '1' } });
+		const single = JSON.parse(one.body.toString());
+		assert.deepEqual(single.map(version => version.id), [all[0].id]);
+		assert.equal(one.headers.get(versionHistoryTruncatedHeader.toLowerCase()), '1');
+
+		// A limit at or beyond the chain length is a complete history and is not truncated.
+		for (const limit of ['4', '5']) {
+			const complete = await request(workspace, { path: '/log.md', query: { versions: '1', limit } });
+			assert.deepEqual(JSON.parse(complete.body.toString()).map(version => version.id), all.map(version => version.id));
+			assert.equal(complete.headers.get(versionHistoryTruncatedHeader.toLowerCase()), undefined);
+		}
+
+		// Direct backend callers keep the old unbounded contract when they omit limit, and
+		// the backend validates the argument even when the HTTP route is bypassed.
+		assert.equal((await workspace.listVersions('/log.md')).length, 4);
+		assert.equal((await workspace.listVersions('/log.md', 2)).length, 2);
+		assert.equal((await workspace.listVersions('/log.md', 2))[0].current, true);
+		await assert.rejects(() => workspace.listVersions('/log.md', 0), error => error.status === 400 && error.code === 'InvalidLimit');
 	});
 });
 

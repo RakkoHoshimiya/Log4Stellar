@@ -162,6 +162,8 @@ export const coreOverrides = {
 
 export const extensionManifestOverrides = {
 	"vscode.markdown-language-features": {
+		"markdown.editNote.title": ["编辑笔记", "編輯筆記", "ノートを編集"],
+		"markdown.previewNote.title": ["预览笔记", "預覽筆記", "ノートをプレビュー"],
 		"markdown.outline.title": ["大纲", "大綱", "アウトライン"],
 		"markdown.history.title": ["版本历史", "版本記錄", "バージョン履歴"],
 		"markdown.history.compare": ["与当前版本对比", "與目前版本比較", "現在のバージョンと比較"],

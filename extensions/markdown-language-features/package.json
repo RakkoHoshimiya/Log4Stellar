@@ -300,6 +300,18 @@
         "icon": "$(file-code)"
       },
       {
+        "command": "markdown.editNote",
+        "title": "%markdown.editNote.title%",
+        "category": "Markdown",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "markdown.previewNote",
+        "title": "%markdown.previewNote.title%",
+        "category": "Markdown",
+        "icon": "$(preview)"
+      },
+      {
         "command": "markdown.togglePreview",
         "title": "%markdown.togglePreview.title%",
         "category": "Markdown"
@@ -788,6 +800,16 @@
           "group": "navigation@3"
         },
         {
+          "command": "markdown.editNote",
+          "when": "activeCustomEditorId == 'vscode.markdown.preview.editor' && !activeCustomEditorTextDiff && !isSessionsWindow",
+          "group": "navigation@4"
+        },
+        {
+          "command": "markdown.previewNote",
+          "when": "activeCustomEditorId == 'vscode.markdown.editor' && !activeCustomEditorTextDiff && !isSessionsWindow",
+          "group": "navigation@4"
+        },
+        {
           "command": "markdown.preview.refresh",
           "when": "activeWebviewPanelId == 'markdown.preview' || activeCustomEditorId == 'vscode.markdown.preview.editor'",
           "group": "1_markdown"
@@ -818,6 +840,16 @@
         {
           "command": "markdown.reopenAsSource",
           "when": "activeCustomEditorId == 'vscode.markdown.preview.editor' && !activeCustomEditorTextDiff && !isSessionsWindow",
+          "group": "navigation"
+        },
+        {
+          "command": "markdown.editNote",
+          "when": "activeCustomEditorId == 'vscode.markdown.preview.editor' && !activeCustomEditorTextDiff && !isSessionsWindow",
+          "group": "navigation"
+        },
+        {
+          "command": "markdown.previewNote",
+          "when": "activeCustomEditorId == 'vscode.markdown.editor' && !activeCustomEditorTextDiff && !isSessionsWindow",
           "group": "navigation"
         }
       ],
@@ -937,6 +969,16 @@
         {
           "command": "markdown.reopenAsSource",
           "when": "activeCustomEditorId == 'vscode.markdown.preview.editor'",
+          "group": "navigation"
+        },
+        {
+          "command": "markdown.editNote",
+          "when": "activeCustomEditorId == 'vscode.markdown.preview.editor'",
+          "group": "navigation"
+        },
+        {
+          "command": "markdown.previewNote",
+          "when": "activeCustomEditorId == 'vscode.markdown.editor'",
           "group": "navigation"
         },
         {
@@ -2278,6 +2320,7 @@
     "check-markdown-editor-package-json": "node ./scripts/updateMarkdownEditorPackageJson.mts --check",
     "test-markdown-editor-package-json": "node --test ./scripts/updateMarkdownEditorPackageJson.test.mts",
     "test-editor-title": "node --test ./scripts/editorTitle.test.mts",
+    "test-note-switch": "node --test ./scripts/noteSwitch.test.mts",
     "test-markdown-editor-clipboard": "node --test ./scripts/clipboardMedia.test.mts ./scripts/markdownEditorMediaTransfer.test.mts",
     "compile-web": "npm-run-all2 -lp bundle-web typecheck-web",
     "bundle-web": "node ./esbuild.browser.mts",
