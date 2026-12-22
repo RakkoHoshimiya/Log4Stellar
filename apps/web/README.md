@@ -13,11 +13,13 @@
 | 托管模式初始化 | [docs/managed-workspaces.md](docs/managed-workspaces.md) |
 | 租户强制双因素、独立桶与迁移 | [docs/tenant-advanced.md](docs/tenant-advanced.md) |
 | 历史版本、附件正文与 OCR | [docs/extended-search.md](docs/extended-search.md) |
+| Web 端保存策略与版本历史窗口（检查点保存、有界读取） | [docs/save-policy.md](docs/save-policy.md) |
 | 大附件断点续传 | [docs/resumable-uploads.md](docs/resumable-uploads.md) |
 | 增量同步（快照、游标、冲突） | [docs/incremental-sync.md](docs/incremental-sync.md) |
 | 账户安全与双因素 | [docs/account-security.md](docs/account-security.md)、[运行时交付](docs/account-security-takeover.md)、[接线方案](docs/account-security-wiring.md) |
 | Git 仓库接入 | [docs/git-integration.md](docs/git-integration.md) |
 | 工作区切换与旧草稿限制 | [docs/workspace-switch-migration.md](docs/workspace-switch-migration.md) |
+| PWA 安装、manifest 图标与 service worker 静态缓存边界 | [docs/pwa-shell.md](docs/pwa-shell.md) |
 | 发布清单（含「改什么代码要同步改哪些文档」） | [docs/release-checklist.md](docs/release-checklist.md) |
 
 Docker 与 Podman 的两种部署方式见[容器部署](docs/container-deployment.md)。公网 HTTPS 中转见 [Nginx 与 SSH 公网中转](docs/nginx-relay.md)。
@@ -30,6 +32,9 @@ apps/web/
   auth.mjs                   本地 SQLite 账号、会话、闲置过期
   managed-auth.mjs           托管 PostgreSQL 账号、会话与租户管理
   auth-gateway.mjs           网关中间件：登录页、工作区选择、各后端的路由与判权
+  service-worker.js          同源 PWA service worker（只缓存公开静态资源）
+  pwa-client.js              工作台内注册 service worker 的小客户端
+  pwa-policy.mjs             可缓存路径/请求分类、缓存名与工作台 HTML 品牌化注入
   login-page.mjs             登录页与第二因素表单的 HTML
   account-security*.mjs      账户安全运行时、DDL、页面、纯校验函数
   workspace-*.mjs            后端工厂（本地目录 / RustFS）、能力矩阵、请求契约、文件 API
@@ -328,6 +333,25 @@ LOG4STELLAR_STORAGE_CONFIG=/tmp/l4s-integration-storage.json LOG4STELLAR_IT=1 \
 它会创建 `l4s-it-office-*` 工作区、结束后删掉相应行和对象，并要求 `soffice` 可执行。默认的
 `node --test apps/web/*.test.mjs` 覆盖路由、状态机、进程外壳和扩展入口，不需要数据库或 LibreOffice。
 
+## PWA 安装与静态资源缓存
+
+工作台现在带 Log4Stellar 品牌的 Web App Manifest（`/manifest.json`）、192/512 图标与
+`apple-mobile-web-app-title`。通过 HTTPS 打开工作台后，浏览器可按其常规的「安装应用」入口安装；
+注册客户端会以 scope `/` 注册 `/service-worker.js`。
+
+service worker 只缓存 `/static/build/`、`/static/extensions/`、`/static/resources/` 下的同源
+静态 GET，且排除 Range、`Authorization`、opaque/no-cors、`Cache-Control: no-store` 与带
+`Set-Cookie` 的响应；采用网络优先、断网回退缓存。它**不缓存**工作台/登录/账户 HTML、`/api/*`、
+`/static/mount/*` 工作区文件、`/sync/*`、`/git/*` 与任何会话响应。因此它不会让断网刷新启动完整
+工作台，也不会把「离线只读（仅当前已加载内容）」变成离线编辑；离线编辑契约见
+[docs/web-offline.md](docs/web-offline.md)。
+
+完整清单、缓存版本清理与发布打包/自检说明见 [docs/pwa-shell.md](docs/pwa-shell.md)。对应测试：
+
+```sh
+node --test apps/web/pwa-shell.test.mjs apps/web/auth-gateway.test.mjs apps/web/web-release.test.mjs
+```
+
 ## 测试
 
 单元测试不需要数据库、不需要对象存储，裸检出即可通过：
@@ -368,6 +392,10 @@ LOG4STELLAR_IT=1 LOG4STELLAR_STORAGE_CONFIG=/tmp/l4s-integration-storage.json \
 ```sh
 LOG4STELLAR_BROWSER_IT=1 node --test apps/web/account-security.browser.test.mjs
 ```
+
+工作台主流程的真实浏览器冒烟（登录 → 打开 Markdown 预览 → 编辑保存 → 刷新后确认持久化）另见
+[docs/web-e2e.md](docs/web-e2e.md)：它需要指向一个已部署或本地构建的工作台地址，以及一次性测试
+账号和浏览器矩阵运行器。
 
 当前基线（`node --test apps/web/*.test.mjs`，27 个测试文件）：**tests 486 / pass 413 /
 fail 0 / skipped 73**。73 个跳过项就是上面两类显式开启的用例。
