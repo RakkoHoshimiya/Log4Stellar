@@ -32,6 +32,9 @@ const serverFiles = [
 	// one of them has to be in the manifest or the editor 404s in a packaged release.
 	'offline-client.js', 'offline-contract.js', 'offline-coordinator.js', 'offline-files.mjs',
 	'offline-provider.js', 'offline-store.js', 'offline-ui.js',
+	// The PWA app-shell worker and its registration client are served directly by
+	// auth-gateway.mjs, so the packaged release must carry all three modules.
+	'pwa-client.js', 'pwa-policy.mjs', 'service-worker.js',
 	// Office document previews (05-Office文件预览.md). Every server module of the pipeline is
 	// listed here: the release is a closed manifest, so a file that is not named is not shipped
 	// and the feature would fail at import time only in production.
@@ -163,6 +166,11 @@ try {
 
 	const server = join(stage, 'server');
 	await copyFiles(app, server, serverFiles);
+	// The gateway serves the workbench manifest/icons from `server/resources/server`
+	// in a release (the source checkout resolves `../../resources/server`), so the
+	// brand assets ship beside the server modules.
+	await copyFiles(join(repo, 'resources', 'server'), join(server, 'resources', 'server'),
+		['manifest.json', 'favicon.ico', 'code-192.png', 'code-512.png']);
 	await copyFiles(repo, stage, ['LICENSE.txt', 'ThirdPartyNotices.txt']);
 	await run('pnpm', ['--dir', server, '--ignore-workspace', 'install', '--prod', '--frozen-lockfile', '--ignore-scripts', '--prefer-offline', '--package-import-method=copy']);
 	if ((await getSource()).fingerprint !== source.fingerprint) {

@@ -24,6 +24,7 @@
 | 工作台挂载 URI、多账号/多工作区隔离、旧草稿恢复策略 | [工作区切换迁移](workspace-switch-migration.md) |
 | 新增服务端模块 | `apps/web/build-web-release.mjs` 的 `serverFiles` 数组（不是文档，但同属「忘了就线上炸」的一类） |
 | 新增 Web 端内置扩展 | `apps/web/web-release.mjs` 的 `webExtensionNames` 与 `build-web-release.mjs` 的 `extensions` |
+| 改动 PWA manifest/图标、工作台 apple 元数据、`/service-worker.js`、`/pwa-client.js`、`/pwa-policy.mjs` 或 `/manifest.json` 等登录前路由 | [PWA 安装与静态应用外壳缓存](pwa-shell.md)；`serverFiles` 与 `server/resources/server` 的打包拷贝 |
 | 新增第三方依赖 | [仓库根 README 的第三方许可证表](../../../README.md#第三方许可证) |
 
 改完文档后必须跑链接检查，失败即非零退出：

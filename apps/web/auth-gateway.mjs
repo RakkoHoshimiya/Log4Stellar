@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { managedWorkspacePath, serveManagedWorkspaceRequest } from './managed-workspace-files.mjs';
 import { tenantManagementPage } from './tenant-management-page.mjs';
 import { accountSecurityPage } from './account-security-page.mjs';
@@ -26,6 +27,7 @@ import { mountPath, serveWorkspaceFile } from './workspace-files.mjs';
 import { isOfflineRequest, serveOfflineRequest } from './offline-files.mjs';
 import { searchPath, serveSearchRequest } from './search-files.mjs';
 import { invitationAcceptPath, serveTenantRequest, tenantPath } from './tenant-files.mjs';
+import { injectPwaShell } from './pwa-policy.mjs';
 
 import { extendedSearchPagePath, extendedSearchPath } from './extended-search.mjs';
 import { extendedSearchPage } from './extended-search-page.mjs';
@@ -39,7 +41,37 @@ const tenantManagementPath = '/account/tenants';
 const accountSecurityPagePath = '/account/security';
 const loginPath = '/login';
 const workbenchPath = '/';
+const serviceWorkerPath = '/service-worker.js';
+const pwaClientPath = '/pwa-client.js';
+const pwaPolicyPath = '/pwa-policy.mjs';
+const pwaManifestPath = '/manifest.json';
 export const workspaceHeader = 'X-Log4Stellar-Workspace';
+
+// The PWA registration client and service worker are code, not data: they are
+// served before the session gate so the browser can install/update the app
+// shell even when the session is gone. The worker itself only caches static
+// assets; see pwa-policy.mjs for the allowlist.
+const serviceWorkerScript = await readFile(new URL('./service-worker.js', import.meta.url), 'utf8');
+const pwaClientScript = await readFile(new URL('./pwa-client.js', import.meta.url), 'utf8');
+const pwaPolicyScript = await readFile(new URL('./pwa-policy.mjs', import.meta.url), 'utf8');
+// Brand assets live under `resources/server` beside the server directory in a
+// release (`server/resources/server`) and at the repo root in the source
+// checkout (`apps/web -> ../../resources/server`). Pick whichever exists so a
+// packaged server does not depend on the checkout layout.
+const pwaResources = [
+	new URL('resources/server/', new URL('./', import.meta.url)),
+	new URL('resources/server/', new URL('../', import.meta.url)),
+	new URL('resources/server/', new URL('../../', import.meta.url)),
+].find(candidate => existsSync(new URL('manifest.json', candidate)));
+if (!pwaResources) {
+	throw new Error('Log4Stellar PWA resources (resources/server/manifest.json) are missing.');
+}
+const pwaManifest = await readFile(new URL('manifest.json', pwaResources), 'utf8');
+const pwaIcons = new Map([
+	['/code-192.png', { type: 'image/png', body: await readFile(new URL('code-192.png', pwaResources)) }],
+	['/code-512.png', { type: 'image/png', body: await readFile(new URL('code-512.png', pwaResources)) }],
+	['/favicon.ico', { type: 'image/x-icon', body: await readFile(new URL('favicon.ico', pwaResources)) }],
+]);
 
 function redirect(ctx, path) {
 	ctx.status = 303;
@@ -265,6 +297,37 @@ export function authGateway({ auth, origin, canReadWorkspace, matchesWorkspaceAc
 			ctx.type = 'js';
 			ctx.set('Cache-Control', 'no-store');
 			ctx.body = sessionClient;
+			return;
+		}
+		if ([serviceWorkerPath, pwaClientPath, pwaPolicyPath].includes(ctx.path) && (ctx.method === 'GET' || ctx.method === 'HEAD')) {
+			ctx.type = 'js';
+			ctx.set('Cache-Control', 'no-store');
+			ctx.set('X-Content-Type-Options', 'nosniff');
+			if (ctx.path === serviceWorkerPath) {
+				// The worker is served at the origin root, so its default scope
+				// is already `/`; state it explicitly for proxies and tests.
+				ctx.set('Service-Worker-Allowed', '/');
+				ctx.body = serviceWorkerScript;
+			} else if (ctx.path === pwaClientPath) {
+				ctx.body = pwaClientScript;
+			} else {
+				ctx.body = pwaPolicyScript;
+			}
+			return;
+		}
+		if (ctx.path === pwaManifestPath && (ctx.method === 'GET' || ctx.method === 'HEAD')) {
+			ctx.type = 'application/manifest+json';
+			ctx.set('Cache-Control', 'no-cache');
+			ctx.set('X-Content-Type-Options', 'nosniff');
+			ctx.body = pwaManifest;
+			return;
+		}
+		const pwaIcon = pwaIcons.get(ctx.path);
+		if (pwaIcon && (ctx.method === 'GET' || ctx.method === 'HEAD')) {
+			ctx.type = pwaIcon.type;
+			ctx.set('Cache-Control', 'no-cache');
+			ctx.set('X-Content-Type-Options', 'nosniff');
+			ctx.body = pwaIcon.body;
 			return;
 		}
 		if ([accountSecurityPagePath, tenantManagementPath].some(path => ctx.path === path + '.js') && ctx.method === 'GET') {
@@ -756,6 +819,13 @@ export function authGateway({ auth, origin, canReadWorkspace, matchesWorkspaceAc
 			ctx.state.sessionUsername = session.user.username ?? session.user.name;
 			ctx.state.workspaceId = selectedWorkspaceId;
 			await next();
+			// The built workbench template is owned by the test-web/app shell,
+			// so the gateway brands its apple metadata and injects the PWA
+			// registration client into the final HTML. Login and account pages
+			// never reach this branch.
+			if (workbench && typeof ctx.body === 'string') {
+				ctx.body = injectPwaShell(ctx.body);
+			}
 		}
 	};
 }

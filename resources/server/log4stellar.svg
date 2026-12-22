@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Log4Stellar">
+	<defs>
+		<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+			<stop offset="0" stop-color="#2a4bd7"/>
+			<stop offset="1" stop-color="#0b1230"/>
+		</linearGradient>
+		<radialGradient id="glow" cx="0.5" cy="0.48" r="0.4">
+			<stop offset="0" stop-color="#6e96ff" stop-opacity="0.35"/>
+			<stop offset="1" stop-color="#6e96ff" stop-opacity="0"/>
+		</radialGradient>
+	</defs>
+	<rect width="512" height="512" rx="112" ry="112" fill="url(#bg)"/>
+	<rect width="512" height="512" rx="112" ry="112" fill="url(#glow)"/>
+	<polygon points="256,86 294.18,207.82 416,246 294.18,284.18 256,406 217.82,284.18 96,246 217.82,207.82" fill="#f4f8ff"/>
+	<polygon points="374,108 383.19,138.81 414,148 383.19,157.19 374,188 364.81,157.19 334,148 364.81,138.81" fill="#ffc857"/>
+	<circle cx="104" cy="372" r="8" fill="#f4f8ff" fill-opacity="0.82"/>
+</svg>
